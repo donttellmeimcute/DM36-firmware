@@ -1,3 +1,13 @@
+# XE1POC DM36 Firmware
+
+Private bring-up for the **Baofeng DM-36**. The port combines the XE1POC multimode firmware with the DM36 board work by Joshua Fuller and the RadioFoundry contributors. The [build and bench notes](docs/dm36.md) describe the supported board revision and validation status.
+
+```sh
+python3 tools/build_current.py --board dm36
+```
+
+---
+
 # DM32-nxdn-p25 — NXDN-P25-DM32 multimodo para el Baofeng DM-32UV
 
 [![Regálame un radio en Throne](https://img.shields.io/badge/Throne-Reg%C3%A1lame%20un%20radio-ff69b4?style=for-the-badge)](https://throne.com/lyraarsgoetia) [![Apóyame en Ko-fi](https://img.shields.io/badge/Ko--fi-Ap%C3%B3yame-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/lyraarsgoetia)

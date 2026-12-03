@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 lyra XE1POC
-"""Build the DM-32UV firmware: RadioFoundry at a pinned public commit plus the patches in integration/current (the DM32
-fork: mode row with AM, extended RX, digital monitor on P25/NXDN, AES-256 for P25/NXDN). Never opens a radio and never
-fetches the AMBE codec.
+"""Build the XE1POC firmware from pinned RadioFoundry sources and local patches.
 
-    python3 tools/build_current.py [--tree build/current] [--cross PREFIX] [--jobs N]
+    python3 tools/build_current.py [--board dm32|dm36] [--tree DIRECTORY] [--cross PREFIX] [--jobs N]
 
-The image is TREE/build/dm32/rfoundry_dm32.bin; package it with TREE/tools/release.py.
+The full image is TREE/build/BOARD/rfoundry_BOARD.bin. It contains no stock AMBE codec.
 """
 import argparse
 import os
@@ -21,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PIN = 'e89121e97a314f0ddd0475f848713ba10710d7db'
 UPSTREAM = 'https://github.com/RadioFoundry/RadioFoundry.git'
 PATCH_DIR = ROOT / 'integration/current'
+DM36_PATCH = ROOT / 'integration/dm36/bringup.patch'
 VARIANT_DIR = ROOT / 'integration/variants'
 RELEASE_VARIANTS = ('full', 'multimode', 'dmr-fm')
 OPTIONAL_MODULES = {
@@ -177,7 +176,7 @@ def out(*args, cwd=None):
 	return subprocess.check_output([str(a) for a in args], cwd=cwd, text=True).strip()
 
 
-def prepare(tree, dstar=False):
+def prepare(tree, dstar=False, board='dm32'):
 	if not (tree / '.git').exists():
 		tree.mkdir(parents=True, exist_ok=True)
 		if any(tree.iterdir()):
@@ -326,6 +325,8 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-dtmf-gnss-home-frequency.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-gps-bds-default.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+	if board == 'dm36':
+		run('git', 'apply', '--binary', '-C2', DM36_PATCH, cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
@@ -348,8 +349,9 @@ def check_monitor_cw():
 
 def main():
 	ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-	ap.add_argument('--tree', type=Path, default=ROOT / 'build/current',
-	                help='dedicated build directory (must be empty on first use)')
+	ap.add_argument('--board', choices=('dm32', 'dm36'), default='dm32', help='target radio')
+	ap.add_argument('--tree', type=Path,
+	                help='dedicated source tree, default build/current (DM32) or build/dm36 (DM36)')
 	ap.add_argument('--cross', default=os.environ.get('CROSS', str(ROOT / 'toolchain/bin/csky-elf-')))
 	ap.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
 	ap.add_argument('--variant', choices=RELEASE_VARIANTS, default='full', help='firmware preset')
@@ -367,10 +369,12 @@ def main():
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
 	args = ap.parse_args()
+	if args.bench_tx_1p25m and args.board != 'dm32':
+		ap.error('--bench-tx-1p25m requires --board dm32')
 	check_monitor_cw()
 	if args.monitor_cw_tests_only:
 		return
-	tree = args.tree.resolve()
+	tree = (args.tree or ROOT / 'build' / ('current' if args.board == 'dm32' else args.board)).resolve()
 	disabled = set(args.without)
 	if not args.dstar or args.variant != 'full' or 'p25' in disabled:
 		disabled.add('dstar')
@@ -381,7 +385,7 @@ def main():
 	if args.no_mdc1200 or 'aprs' in disabled:
 		disabled.add('mdc1200')
 	dstar = 'dstar' not in disabled
-	prepare(tree, dstar)
+	prepare(tree, dstar, args.board)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
@@ -400,7 +404,7 @@ def main():
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
 	options['DSTAR'] = 'y' if dstar else 'n'
 	options.update({name: 'y' if key in args.with_modules else 'n' for key, name in EXPERIMENTAL_MODULES.items()})
-	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
+	run('make', '-j%d' % args.jobs, 'BOARD=' + args.board, 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, 'all', 'stack-check', cwd=tree)
 
