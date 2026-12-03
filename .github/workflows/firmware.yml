@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -46,7 +50,9 @@ jobs:
         working-directory: build/dm36
         run: |
           export MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf- CONFIG_M17=y CONFIG_MDC1200=y CONFIG_DSTAR=y"
+          git fetch --no-tags --depth=1 "$GITHUB_WORKSPACE" "$GITHUB_SHA"
           python3 tools/release.py --board dm36 --version "bringup-${GITHUB_SHA:0:8}" --git "$GITHUB_SHA"
+          (cd dist && sha256sum --check SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: dm36-bringup-no-codec
@@ -55,4 +61,43 @@ jobs:
             integration/dm36/LICENSE
             integration/dm36/AUTHORS
             integration/dm36/CONTRIBUTORS
+            LICENSE
+            LICENSES/
+            docs/dm36.md
           if-no-files-found: error
+
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dm36-bringup-no-codec
+          path: package
+      - name: Publish the DM-36 bench image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="dm36-bringup-${GITHUB_SHA:0:8}"
+          if gh release view "$tag" >/dev/null; then
+            echo "Release $tag already exists"
+            exit 0
+          fi
+          dist=package/build/dm36/dist
+          (cd "$dist" && sha256sum --check SHA256SUMS)
+          cp "$dist"/rfoundry-*.bin "$dist"/rfoundry-*.json "$dist"/SHA256SUMS package/
+          archive="Baofeng-DM36-bringup-${GITHUB_SHA:0:8}.zip"
+          (cd package && python3 -m zipfile -c "../$archive" LICENSE LICENSES integration docs SHA256SUMS rfoundry-*.bin rfoundry-*.json)
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease \
+            --title "Baofeng DM-36 · Experimental" --notes-file - \
+            "$archive" package/SHA256SUMS package/rfoundry-*.bin package/rfoundry-*.json <<'NOTES'
+          Compilación experimental de lyra XE1POC para el Baofeng DM-36 con placa DM36-C7000-V2.0. Basada en el trabajo de Joshua Fuller y RadioFoundry. Incluye la imagen sin AMBE, su manifiesto, licencias y sumas SHA-256.
+
+          Pendientes las pruebas de encendido, audio y RF en un radio físico. Conserva respaldos de las memorias de programa y datos. [Flasher web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/) · [Notas de la placa](https://github.com/donttellmeimcute/DM36-firmware/blob/main/docs/dm36.md).
+          NOTES
