@@ -1371,18 +1371,27 @@ index 0000000..378f76c
 +include boards/dm32/config.mk
 diff --git a/boards/dm36/freertos_board.h b/boards/dm36/freertos_board.h
 new file mode 100644
-index 0000000..f8a73d7
+index 0000000..c110205
 --- /dev/null
 +++ b/boards/dm36/freertos_board.h
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,18 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC
 +#ifndef FREERTOS_BOARD_H
 +#define FREERTOS_BOARD_H
-+// The inherited 32.5 KiB less the 1536-byte GPS task (no GPS) and 2048 bytes once counted as a broadcast receive ring.
-+// The broadcast receiver takes nothing from the heap: that 2 KiB ring is APRS's FM receive ring (fm_rx_audio.c), so
-+// the spare is about 2.2 KiB at the most rather than the inherited 4.2 KiB; tasks.heap_min_free shows it on the radio
-+#define configTOTAL_HEAP_SIZE (29 * 1024 + (CONFIG_GPS ? 1536 : 0))
++
++// Keep the shared full build's RTOS budget minus the 1536-byte GPS task.
++#if CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF
++#define configTOTAL_HEAP_SIZE (31 * 1024)
++#else
++// Smaller mode sets reach different code paths after LTO and can need larger stack frames.
++#define configTOTAL_HEAP_SIZE (31 * 1024 + 1280)
++#define START_TASK_STACK 704
++#define RADIO_TASK_STACK 832
++#define UI_TASK_STACK_WORDS 688
++#endif
++
 +#endif
 diff --git a/boards/dm36/io_init.h b/boards/dm36/io_init.h
 new file mode 100644
@@ -2917,3 +2926,26 @@ index 0000000..c8719b7
 @@ -0,0 +1,2 @@
 +SPDX-FileCopyrightText: 2026 The RadioFoundry Authors
 +SPDX-License-Identifier: MIT
+diff --git a/site/rfoundrysite/repo.py b/site/rfoundrysite/repo.py
+index fc3d188..557813f 100644
+--- a/site/rfoundrysite/repo.py
++++ b/site/rfoundrysite/repo.py
+@@ -92,10 +92,15 @@ FEATURE_LINE = re.compile(r"^CONFIG_(\w+)\s*\?=\s*(.*)$")
+ def feature_names(text=None):
+ 	"""The FEATURES list of config/features.mk, in its order"""
+ 	text = text if text is not None else read("config/features.mk")
+-	m = re.search(r"^FEATURES\s*:=\s*((?:.*\\\n)*.*)$", text, re.M)
+-	if not m:
++	lines = re.findall(r"^FEATURES[ \t]*(:=|\+=)[ \t]*(.*)$", text.replace("\\\n", " "), re.M)
++	names = []
++	for op, switches in lines:
++		if op == ":=":
++			names = []
++		names.extend(switches.split("#", 1)[0].split())
++	if not names:
+ 		raise SourceError("config/features.mk: no FEATURES list")
+-	return m.group(1).replace("\\\n", " ").split()
++	return list(dict.fromkeys(names))
+ 
+ 
+ def features():

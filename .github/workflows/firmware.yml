@@ -15,29 +15,22 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install build dependencies
+      - name: Install C-SKY toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential bison flex texinfo zlib1g-dev \
-            libgmp-dev libmpfr-dev libmpc-dev
-      - uses: actions/cache@v4
-        id: toolchain
-        with:
-          path: toolchain
-          key: csky-toolchain-${{ runner.os }}-${{ hashFiles('tools/bootstrap_toolchain.sh', 'tools/bootstrap_newlib.sh', 'sources.lock.json') }}
-      - name: Build C-SKY toolchain
-        if: steps.toolchain.outputs.cache-hit != 'true'
-        env:
-          SOURCES_ONLY: research/toolchain
-          JOBS: 4
-        run: |
-          sh tools/bootstrap_toolchain.sh
-          sh tools/bootstrap_newlib.sh
+          set -eu
+          image=ghcr.io/radiofoundry/rfoundry-csky-gcc14@sha256:dde69b4d359c1371300c19dbc94586ce0f47dac4dd84f0cbae43920240977e97
+          container=$(docker create "$image")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p toolchain
+          docker cp "$container:/opt/csky-elf/." toolchain/
+          toolchain/bin/csky-elf-gcc --version
       - name: Build DM36 firmware
         run: python3 tools/build_current.py --board dm36 --jobs 4
+      - name: Check the DMR and FM preset
+        run: python3 tools/build_current.py --board dm36 --tree build/dm36-lean --variant dmr-fm --jobs 4
       - name: Run board, CPS and protocol tests
         run: |
           set -eu
