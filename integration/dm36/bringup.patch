@@ -3011,3 +3011,69 @@ index a89f244..6f8d3a6 100755
          r.configure(sorted(C7_BOARDS)[0])
          return radio, r
  
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 2ebb1d9..ef1f592 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -10380,6 +10380,7 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #endif
+ #if CONFIG_GPS_SKY
+ 	[SCR_GPS] = &ui_gps_screen,
++#endif
+ #if CONFIG_RSSI_GRAPH
+ 	[SCR_RSSI_GRAPH] = &ui_rssi_graph_screen,
+ #endif
+@@ -10392,7 +10393,6 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #if CONFIG_MONITOR_SCAN || CONFIG_CW
+ 	[SCR_SIGNAL_TOOLS] = &signal_tools_screen,
+ #endif
+-#endif
+ #if CONFIG_SATELLITE_TLE
+ 	[SCR_SATELLITE_PASSES] = &ui_satellite_passes_screen,
+ 	[SCR_SATELLITE] = &ui_satellite_screen,
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index d85da9f..62936b5 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -866,7 +866,7 @@ TESTS   += uiFlowTest uiFlowTestNoColor uiFlowTestNxdnScrambler uiSim
+ # Explicit target: built after the optional radio API patches are loaded, without RF hardware.
+ uiSignalToolsTest: uiSignalToolsTest.c $(UIDEPS)
+ 	$(CC) $(UIFLAGS) -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
+-		-o $@ uiSignalToolsTest.c $(UIAPP) -lz -lm
++		-DCONFIG_GPS=0 -DCONFIG_RSSI_GRAPH=1 -o $@ uiSignalToolsTest.c $(UIAPP) -lz -lm
+ 
+ TESTS += uiFlowTestReplay
+ uiFlowTestReplay: uiFlowTest.c $(UIDEPS)
+diff --git a/tests/host/uiSignalToolsTest.c b/tests/host/uiSignalToolsTest.c
+index 8511053..e128865 100644
+--- a/tests/host/uiSignalToolsTest.c
++++ b/tests/host/uiSignalToolsTest.c
+@@ -2,6 +2,7 @@
+ #include <stdio.h>
+ #include "sim/ui_sim.h"
+ #include "radio/monitor_cw.h"
++#include "ui/ui_nav.h"
+ 
+ static unsigned failures;
+ 
+@@ -70,10 +71,19 @@ int main(void)
+ 	const sim_geom_t *screen = sim_geom_find("160x128");
+ 	if (screen == NULL)
+ 		return 1;
++	CHECK(ui_scr[SCR_RSSI_GRAPH] != NULL);
++	CHECK(ui_scr[SCR_MONITOR_SCAN] != NULL);
++	CHECK(ui_scr[SCR_MORSE] != NULL);
++	CHECK(ui_scr[SCR_SIGNAL_TOOLS] != NULL);
++	if (failures)
++		return 1;
++	sim_reset(screen, SIM_MAP_K);
++	ui_push(SCR_RSSI_GRAPH, 0);
++	CHECK(run("expect:screen=rssi-graph long:back expect:screen=home"));
+ 	monitor_test(screen);
+ 	morse_test(screen);
+ 	if (failures)
+ 		return 1;
+-	puts("Monitor Scan and Morse UI flows passed");
++	puts("RSSI graph, Monitor Scan and Morse UI flows passed without GPS");
+ 	return 0;
+ }
