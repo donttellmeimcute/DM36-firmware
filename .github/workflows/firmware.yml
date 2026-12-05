@@ -41,7 +41,8 @@ jobs:
           python3 -m unittest discover -s tests -p test_build_current.py
           cd build/dm36/tests/host
           tests="txBandsTest preflashTest receiveControlTest audioRouteTest fd6818Test cpsFastTest
-            radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar uiSignalToolsTest"
+            radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar uiSignalToolsTest
+            keyassignTest uiFlowTest dmrCallTest radioCoreTest radioFeaturesTest"
           make -j4 $tests
           for t in $tests; do
             ./"$t"

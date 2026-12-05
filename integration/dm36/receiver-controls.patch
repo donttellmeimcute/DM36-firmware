@@ -1,0 +1,786 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 827617b..1da28ab 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -149,7 +149,8 @@ static bool pcm_on;		// a beep or DMR voice plays through the codec
+ static bool rx_audio;		// the squelch is open (the radio's audio hook)
+ #ifdef BOARD_VOLUME_HEADER
+ static uint8_t vol_step = RADIO_VOLUME_DEFAULT;
+-static bool vol_muted;
++static volatile bool vol_muted;
++static bool volume_initialized;
+ #endif
+ static bool asleep;		// the receiver is powered down between listen windows (rx_sleep)
+ static bool aprs_listen;	// APRS takes the HR_C7000's FM audio (aprs_listen_route)
+@@ -537,7 +538,10 @@ static bool rx_tune(uint32_t hz, radio_bw_t bw, const subtone_t *tone, bool am,
+ 	if (board_nfm_rx_only(hz) && (am || mode != RADIO_MODE_FM))
+ 		return false;
+ 	dmr_disarm();	// a retune ends DMR TX (the hotspot's rx() disarms too)
+-	bool back = keep && mode == RADIO_MODE_DMR && have_rx && hz == rx_hz && !asleep;
++	// An interrupted burst can leave the synthesizer on the repeater input. A split
++	// channel gets a full RX setup on release, including the RF-B state sequence.
++	bool back = keep && mode == RADIO_MODE_DMR && have_rx && hz == rx_hz && tx_hz == hz &&
++		!asleep && fd6818_receiving_at(&fd, synth_hz(hz));
+ 	wake();
+ 	pa_off();
+ 	lna(hz, true);
+@@ -570,6 +574,11 @@ static bool rx_tune(uint32_t hz, radio_bw_t bw, const subtone_t *tone, bool am,
+ 		vol_apply();
+ #endif
+ 	}
++	// Extended UHF has no factory alignment. If the first tune misses lock, make a new RX transition.
++	if (hz > 480000000u && !fd6818_pll_locked(&fd, RF_LOCK_MS)) {
++		fd6818_set_freq(&fd, synth_hz(hz));
++		fd6818_set_state(&fd, FD6818_STATE_RX);
++	}
+ 	rx_hz = hz;
+ 	rx_bw = bw;
+ 	rx_tone = tone != NULL ? *tone : (subtone_t){ TONE_NONE, 0 };
+@@ -829,6 +838,11 @@ static bool tx_dtmf(char digit)
+ 
+ static void status(radio_status_t *st)
+ {
++	// Outside the aligned band, an unlocked receiver's noise and RSSI registers can look like a carrier.
++	if (have_rx && rx_hz > 480000000u && !(fd6818_read(&fd, FD6818_REG_CSS_STATUS) & FD6818_CSS_PLL_LOCK)) {
++		*st = (radio_status_t){ .rssi_dbm = -140, .noise = UINT8_MAX };
++		return;
++	}
+ 	uint16_t r67 = fd6818_read(&fd, FD_REG_RSSI);
+ 	uint16_t r65 = fd6818_read(&fd, FD_REG_NOISE);
+ 	last_rssi_raw = fd6818_rssi_raw(r67);
+@@ -922,6 +936,9 @@ static uint8_t amp_gate_quiet;
+ static void amp_pin(void)
+ {
+ 	bool gate = BOARD_DMR_AMP_GATE && amp_gated && (amp_users & (uint8_t)~(AMP_RADIO | AMP_PCM)) == 0;
++#ifdef BOARD_VOLUME_HEADER
++	gate = gate || vol_muted;
++#endif
+ 	hrc_pin_write(PIN_AMP_EN, amp_users != 0 && !gate);
+ }
+ 
+@@ -986,8 +1003,14 @@ static void volume(uint8_t percent)
+ 	if (step > RADIO_VOLUME_MAX) {
+ 		step = RADIO_VOLUME_MAX;
+ 	}
+-	vol_muted = step == 0;
++	if (volume_initialized && step == vol_step)
++		return;
++	volume_initialized = true;
+ 	vol_step = (uint8_t)step;
++	if (step == 0) {
++		vol_muted = true;
++		audio(rx_audio);
++	}
+ 	uint8_t code = hrc7000_dac_code(hrc7000_volume_db(step, RADIO_VOLUME_DEFAULT, RADIO_VOLUME_MAX, 12));
+ 	if (fd.bus != NULL) {
+ 		hrc7000_set_dac_gain(&modem, code);
+@@ -995,7 +1018,10 @@ static void volume(uint8_t percent)
+ 		modem.dac_gain = code;	// before init(): its codec set-up writes the kept gain
+ 	}
+ 	vol_apply();
+-	audio(rx_audio);	// step 0 and back: the amplifier
++	if (vol_muted && step != 0) {
++		vol_muted = false;
++		audio(rx_audio);
++	}
+ }
+ 
+ #endif
+diff --git a/boards/dm36/bands.h b/boards/dm36/bands.h
+index 6135d0c..0d3d64e 100644
+--- a/boards/dm36/bands.h
++++ b/boards/dm36/bands.h
+@@ -15,6 +15,6 @@ static const band_t bands[] = {
+ #if CONFIG_RX_EXT
+ 	{ 16000000, 65000000, false },
+ 	{ 174000000, 400000000, false },
+-	{ 480000000, 740000000, false },
++	{ 480000000, 1120000000, false },
+ #endif
+ };
+diff --git a/boards/dm36/board.c b/boards/dm36/board.c
+index 2bd8890..ecc52c7 100644
+--- a/boards/dm36/board.c
++++ b/boards/dm36/board.c
+@@ -22,6 +22,10 @@ static bool rx_ext_on;
+ #include "bands.h"
+ #define BOARD_NO_HOME_KEYS
+ #include "../dm32/board_keys.h"
++// Four programmable Home keys use the existing codeplug roles after SK1 and SK2.
++#undef BOARD_NO_HOME_KEYS
++static const uint8_t home_keys[] = { KEY_1, KEY_2, KEY_3, KEY_4 };
++static const char *const home_key_names[] = { "1", "2", "3", "4" };
+ #define BOARD_REPLAY_SECTION
+ #include "../dm32/board_replay.h"
+ const hal_flash_map_t board_flash_map = {
+diff --git a/boards/dm36/config.mk b/boards/dm36/config.mk
+index 378f76c..8e6ecd4 100644
+--- a/boards/dm36/config.mk
++++ b/boards/dm36/config.mk
+@@ -16,4 +16,6 @@ CONFIG_VOX ?= n
+ BOARD_NOT_WRITTEN += VOX # the board has no microphone level hook
+ BOARD_NOT_WRITTEN += AUDIO_PROBE # the board has no audio tap hook
+ 
++CONFIG_RX_EXT_ON ?= y
++
+ include boards/dm32/config.mk
+diff --git a/boards/dm36/tests/receiveControlTest.c b/boards/dm36/tests/receiveControlTest.c
+index cf84247..e00e4b6 100644
+--- a/boards/dm36/tests/receiveControlTest.c
++++ b/boards/dm36/tests/receiveControlTest.c
+@@ -17,6 +17,10 @@ static uint32_t dac;
+ 
+ static uint16_t af, adc;
+ static bool end_beep, amplifier;
++static unsigned dac_writes;
++void hrc7000_set_dac_gain(hrc7000_t *d, uint8_t code) { d->dac_gain = code; dac_writes++; }
++uint8_t hrc7000_dac_code(int db) { return (uint8_t)db; }
++int hrc7000_volume_db(unsigned step, unsigned def_step, unsigned steps, int top_db) { return (int)step; }
+ 
+ void fd6818_set_mode(fd6818_t *dev, fd6818_mode_t next)
+ {
+@@ -166,6 +170,27 @@ int main(void)
+ 	test_aprs_receive_mute();
+ 	test_volume_knob();
+ 	test_dmr_amp_gate();
++	set_mode(RADIO_MODE_DMR);
++	audio(true);
++	volume(50);
++	speaker_pcm(true);
++	assert(amplifier);
++	volume(0);
++	assert(!amplifier);
++	frames(500, 1); // Speech, a new PCM session, and a concurrent beep must all respect the knob.
++	speaker_pcm(false);
++	speaker_pcm(true);
++	amp(AMP_SIDE, true);
++	assert(!amplifier);
++	unsigned before = dac_writes;
++	volume(1); // Same hardware step as zero.
++	assert(!amplifier && dac_writes == before);
++	volume(50);
++	assert(amplifier && dac_writes == before + 1);
++	amp(AMP_SIDE, false);
++	speaker_pcm(false);
++	audio(false);
++	assert(!amplifier);
+ 	puts("receiveControlTest: mode change, APRS receive mute, volume knob and DMR amp gate passed");
+ 	return 0;
+ }
+diff --git a/boards/dm36/tests/txBandsTest.c b/boards/dm36/tests/txBandsTest.c
+index ffb4edd..ab3b38f 100644
+--- a/boards/dm36/tests/txBandsTest.c
++++ b/boards/dm36/tests/txBandsTest.c
+@@ -35,6 +35,12 @@ int main(void)
+ 	unsigned checks = 0;
+ 	for (unsigned ext = 0; ext < 2; ext++) {
+ 		board_rx_ext_set(ext != 0);
++		const uint32_t upper[] = { 512000000u, 769000000u, 851012500u, 1120000000u };
++		for (unsigned i = 0; i < sizeof upper / sizeof upper[0]; i++) {
++			assert(board_in_band(upper[i], false) == (ext != 0));
++			assert(!board_in_band(upper[i], true) && board_tx_band(upper[i]) < 0);
++		}
++		assert(!board_in_band(1120000001u, false));
+ 		for (unsigned i = 0; i < board.band_count; i++) {
+ 			assert(bands[i].tx == rated(bands[i].lo_hz / 2 + bands[i].hi_hz / 2));	// an edge can be shared
+ 			const uint32_t edge[] = { bands[i].lo_hz - 1, bands[i].lo_hz, bands[i].hi_hz, bands[i].hi_hz + 1 };
+diff --git a/core/dmr/call/dmr_call.c b/core/dmr/call/dmr_call.c
+index 04c7dde..4df82fa 100644
+--- a/core/dmr/call/dmr_call.c
++++ b/core/dmr/call/dmr_call.c
+@@ -581,11 +581,14 @@ static bool group_listened(uint32_t tg, uint32_t now)
+ 
+ // Our own call echoed by the repeater, which trails our terminator by a few bursts, or replays an over it heard while
+ // down once a wake-up in the same key-up starts it. Later, with no key-up, our ID as the source is a parrot or test
+-// service playing the call back, or a clone of the ID, and plays like any other (#294)
++// service playing the call back, or a clone of the ID, and plays like any other (#294). Only a repeater (or a single
++// frequency repeater) echoes us: on plain simplex only the key-up counts, as a hotspot's parrot can answer within the
++// window. The window closes once the echo's terminator ends it (rx_burst): a call from our ID after that is a new one
+ static bool own_echo(const dmr_lc_t *l, uint32_t now)
+ {
+ 	return l->src == s.cfg.own_id &&
+-	       (s.tx != TX_NONE || !elapsed(now, s.tx_end_ms, s.tx_end_seen, DMR_CALL_OWN_ECHO_MS));
++	       (s.tx != TX_NONE ||
++		((s.cfg.rmo || sfr_user()) && !elapsed(now, s.tx_end_ms, s.tx_end_seen, DMR_CALL_OWN_ECHO_MS)));
+ }
+ 
+ static bool rx_accept(const dmr_lc_t *l, uint32_t now)
+@@ -1331,6 +1334,9 @@ static void rx_burst(const dmr_burst_t *b, uint32_t now, uint32_t slot)
+ 			// Through a repeater only the call's own terminator ends it (the timeout does the rest)
+ 			if (s.cfg.rmo && memcmp(lc, s.call_lc, DMR_LC_BYTES) != 0)
+ 				break;
++			// The echo of our over ended: what our ID sends next is a new call, a parrot's playback (own_echo)
++			if (s.rx == RXC_OTHER && s.rx_echo && s.tx == TX_NONE)
++				s.tx_end_seen = false;
+ 			memcpy(s.term_lc, s.call_lc, DMR_LC_BYTES);
+ 			s.term_ms = now;
+ 			s.term_seen = true;
+diff --git a/core/dmr/call/dmr_call.h b/core/dmr/call/dmr_call.h
+index b5e5ec3..e04d051 100644
+--- a/core/dmr/call/dmr_call.h
++++ b/core/dmr/call/dmr_call.h
+@@ -61,7 +61,7 @@ typedef enum {
+ #define DMR_SFR_DUALPATH_MS		120	// a burst with a failed frame waits this long for the other copy (90 ms behind)
+ 
+ #define DMR_CALL_NO_LC_RUN		6	// hear all: voice bursts in order with no LC that decodes (a RAS repeater) before they play as a call
+-#define DMR_CALL_OWN_ECHO_MS		700	// a call from our own ID this soon after we stopped transmitting is the repeater's echo of it; later, a parrot's playback
++#define DMR_CALL_OWN_ECHO_MS		700	// through a repeater or an SFR, a call from our own ID this soon after we stopped transmitting is its echo of our call, unless that echo already ended; later, a parrot's playback
+ #define DMR_CALL_ALIGN_MS		300	// DMO: reply aligned to a station heard this recently (within the modem's slot memory, 390 ms on the HR_C6000)
+ #define DMR_CALL_TX_DONE_GUARD_MS	1500	// tx_done overdue after the last burst: force receive
+ #define DMR_CALL_TX_MAX_INFLIGHT	4	// bursts queued ahead of the air at most
+diff --git a/core/input/keyassign.c b/core/input/keyassign.c
+index 45315cf..8a2e474 100644
+--- a/core/input/keyassign.c
++++ b/core/input/keyassign.c
+@@ -6,6 +6,7 @@
+ #if CONFIG_KEY_ASSIGN
+ #include <string.h>
+ #include "input/keyassign.h"
++#include "input/input_engine.h"
+ 
+ // The input action each function sends (Monitor and Tone burst as raw edges, the rest as a press or long press)
+ static const uint8_t fn_action[KEYFN_COUNT] = {
+@@ -118,8 +119,7 @@ void keyassign_build(const keymap_entry_t *base, uint8_t base_len, const uint8_t
+ #endif
+ 			if (press == KEYFN_MONITOR || (press == KEYFN_DEFAULT && m->raw_edges)) {
+ 				m->short_action = press == KEYFN_MONITOR ? ACT_MONITOR : m->short_action;
+-				// Held for as long as the key is. A hold function of its own also runs (DMR channels: on FM the
+-				// key is the squelch break and the UI drops it, #19); none: no long press
++				// Monitor keeps its down/up edges. A separately assigned hold also sends its own action.
+ 				m->long_action = hold != KEYFN_DEFAULT ? fn_action[hold] : m->short_action;
+ 				m->raw_edges = true;
+ 				break;
+@@ -158,6 +158,7 @@ void keyassign_build_home(keymap_entry_t *out, uint8_t base_len, const uint8_t *
+ 		}
+ 		for (uint8_t k = 0; k < base_len; k++) {
+ 			if (out[k].bit == home_keys[i] && !out[k].raw_edges) {
++				out[k].dtmf = input_dtmf_digit(&out[k]);
+ 				out[k].short_action = out[k].long_action = (uint8_t)(ACT_HOME_KEY_1 + i);
+ 				break;
+ 			}
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 2ddfa24..320f1a3 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -909,6 +909,9 @@ static void end_reception(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ 	}
+ 	sm->close_count = 0;
++#if CONFIG_AM_RX
++	sm->am_open_pending = false;
++#endif
+ }
+ 
+ // Receive on what view.ch says now
+@@ -4798,12 +4801,23 @@ static bool scan_listens(const channel_t *ch, uint16_t number)
+ 	return true;
+ }
+ 
++typedef struct {
++	const radio_sm_t *sm;
++	channel_t ch;
++} scan_candidate_t;
++
++static bool scan_read_candidate(uint16_t pos, void *ctx)
++{
++	scan_candidate_t *candidate = ctx;
++	const zone_t *zone = &candidate->sm->zone;
++	return pos < zone->count && channel_read(zone->channels[pos], &candidate->ch) && !candidate->ch.scan_skip &&
++	       scan_listens(&candidate->ch, zone->channels[pos]);
++}
++
+ static bool scan_usable(uint16_t pos, void *ctx)
+ {
+-	const radio_sm_t *sm = ctx;
+-	channel_t ch;
+-	return pos < sm->zone.count && channel_read(sm->zone.channels[pos], &ch) && !ch.scan_skip &&
+-	       scan_listens(&ch, sm->zone.channels[pos]);
++	scan_candidate_t candidate = { .sm = ctx };
++	return scan_read_candidate(pos, &candidate);
+ }
+ 
+ // Dual watch (SCAN_DUAL): the receiver alternates between two channels, dual[0] and dual[1], skip flags ignored. With
+@@ -5260,16 +5274,17 @@ static bool scan_step(radio_sm_t *sm, uint32_t now_ms)
+ 		vfo_set_hz(sm, hz);
+ 		tune(sm, now_ms);
+ 	} else {
+-		bool resume_peek = sc->peeking && !scan_pos_skipped(sc, sc->sweep_pos) && scan_usable(sc->sweep_pos, sm);
++		scan_candidate_t candidate = { .sm = sm };
++		bool resume_peek = sc->peeking && !scan_pos_skipped(sc, sc->sweep_pos) &&
++				   scan_read_candidate(sc->sweep_pos, &candidate);
+ 		same_hold = resume_peek && sc->phase != SCAN_PH_RESUME;
+-		int pos = resume_peek ? sc->sweep_pos : scan_next_pos(sc, sm->zone.count, scan_usable, sm);
++		int pos = resume_peek ? sc->sweep_pos : scan_next_pos(sc, sm->zone.count, scan_read_candidate, &candidate);
+ 		sc->peeking = false;
+-		channel_t ch;
+-		if (pos < 0 || !channel_read(sm->zone.channels[pos], &ch)) {
++		if (pos < 0) {
+ 			scan_stop(sm, false, now_ms);
+ 			return false;
+ 		}
+-		set_channel(sm, (uint16_t)pos, &ch);
++		set_channel(sm, (uint16_t)pos, &candidate.ch);
+ 		tune(sm, now_ms);
+ 	}
+ 	scan_tuned(sc, now_ms);
+@@ -5585,13 +5600,14 @@ static void scan_dmr_early_sample(radio_sm_t *sm, uint32_t now_ms)
+ 	uint32_t age = now_ms - sc->tuned_ms;
+ 	if ((sc->kind != SCAN_ZONE && sc->kind != SCAN_VFO) || sc->phase != SCAN_PH_LISTEN ||
+ 	    sm->view.ch.mode != RADIO_MODE_DMR || sm->view.monitor || sc->quiet_samples ||
+-	    age < 7 || age > 16)
++	    age < 7 || age >= RADIO_POLL_MS)
+ 		return;
+ 	uint16_t dwell = sc->kind == SCAN_ZONE ? sm->set.zone_scan_dwell_ms : sm->set.scan_dwell_ms;
+ 	if (dwell >= RADIO_SCAN_DMR_FALLBACK_MS)
+ 		return;
+ 	radio_status_t st;
+ 	board.radio->status(&st);
++	sc->early_sample_ms = (uint8_t)age;
+ 	sc->quiet_samples = carrier_heard(sm, st.noise) || dmr_strength_heard(sm, st.rssi_dbm) ? -1 : 1;
+ }
+ #endif
+@@ -5749,14 +5765,19 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 		uint16_t dwell = sc->kind == SCAN_ZONE ? sm->set.zone_scan_dwell_ms : sm->set.scan_dwell_ms;
+ 		if (dmr && dwell < RADIO_SCAN_DMR_FALLBACK_MS) {
+ 			uint32_t age = now_ms - sc->tuned_ms;
+-			if (sc->quiet_samples == 1 && age >= RADIO_POLL_MS && age <= 30 && !carrier)
++			if (sc->quiet_samples == 1 && age >= RADIO_POLL_MS && age < RADIO_SCAN_DMR_DWELL_MS && !carrier) {
++				sc->middle_sample_ms = (uint8_t)age;
+ 				sc->quiet_samples = 2;
++			}
+ 			if (dwell < RADIO_SCAN_DMR_DWELL_MS)
+ 				dwell = RADIO_SCAN_DMR_DWELL_MS;
+-			// Samples at 7-16, 25-30 and 50-52 ms leave at most 27 ms between readings around
+-			// a 60 ms TDMA cycle. Use the original three polls if a tick was late or ambiguous.
++			// Use measured spacing, including the gap across the end of the 60 ms TDMA cycle.
++			// Three quiet readings can rule out a burst only if every gap is at most 27 ms.
++			bool covered = sc->quiet_samples == 2 && age >= dwell &&
++				       sc->middle_sample_ms - sc->early_sample_ms <= 27 &&
++				       age - sc->middle_sample_ms <= 27u && age - sc->early_sample_ms >= 33u;
+ 			if (sc->phase == SCAN_PH_LISTEN && age >= dwell && !rejected && !sc->heard &&
+-			    !carrier && !sync && (sc->quiet_samples != 2 || age > 52))
++			    !carrier && !sync && !covered)
+ 				dwell = RADIO_SCAN_DMR_FALLBACK_MS;
+ 		}
+ 		sc->cfg.dwell_ms = dwell < sc->cfg.settle_ms ? sc->cfg.settle_ms : dwell;
+@@ -12038,6 +12059,12 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 		     !parked(&sm->view.ch) && !sm->view.am_unavailable;
+ 	bool holds = !sm->view.am_unavailable && (listening || (sm->view.tone_ok && (sq == 0 || st.noise < close_below)));
+ 
++#if CONFIG_AM_RX
++	bool marginal_am = sm->view.am && sm->view.state == RS_IDLE && sq && opens &&
++			   (unsigned)st.noise + RADIO_SQL_HYST_DB >= open_below;
++	opens = opens && (!marginal_am || sm->am_open_pending);
++	sm->am_open_pending = marginal_am;
++#endif
+ 	if (sm->view.state == RS_IDLE) {
+ 		if (opens) {
+ 			sm->view.state = RS_RX;
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 329884f..ed7cb67 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -383,6 +383,9 @@ typedef struct {
+ 	bool retune_due;		// the reference trim changed: tune at retune_due_ms (RREQ_RETUNE)
+ 	uint32_t retune_due_ms;
+ 	uint32_t tx_start_ms;
++#if CONFIG_AM_RX
++	bool am_open_pending;
++#endif
+ 	uint8_t close_count;		// polls in a row above the close threshold
+ 	uint8_t tone_count;		// polls in a row disagreeing with view.tone_ok (debounce)
+ 	int16_t rssi_published;
+diff --git a/core/radio/scan.c b/core/radio/scan.c
+index b247324..298cc75 100644
+--- a/core/radio/scan.c
++++ b/core/radio/scan.c
+@@ -225,8 +225,9 @@ int scan_next_pos(scan_t *s, uint16_t count, scan_usable_fn usable, void *ctx)
+ 	if (count == 0) {
+ 		return -1;
+ 	}
+-	bool priority_ok = s->cfg.priority && s->priority_pos < count && pos_ok(s, s->priority_pos, usable, ctx);
+-	if (priority_ok && s->since_priority >= SCAN_PRIORITY_EVERY) {
++	bool priority = s->cfg.priority && s->priority_pos < count;
++	bool priority_due = priority && s->since_priority >= SCAN_PRIORITY_EVERY;
++	if (priority_due && pos_ok(s, s->priority_pos, usable, ctx)) {
+ 		s->since_priority = 0;
+ 		return s->priority_pos;
+ 	}
+@@ -243,7 +244,7 @@ int scan_next_pos(scan_t *s, uint16_t count, scan_usable_fn usable, void *ctx)
+ 			return p;
+ 		}
+ 	}
+-	if (priority_ok) {
++	if (priority && !priority_due && pos_ok(s, s->priority_pos, usable, ctx)) {
+ 		s->since_priority = 0;
+ 		return s->priority_pos;	// priority on and the start channel is the only one left
+ 	}
+diff --git a/core/radio/scan.h b/core/radio/scan.h
+index 17fb65f..d064932 100644
+--- a/core/radio/scan.h
++++ b/core/radio/scan.h
+@@ -46,6 +46,7 @@ typedef struct {
+ 	uint32_t heard_ms;	// this stop: the last poll with a carrier or sync (heard: one since the settle)
+ 	bool heard;
+ 	bool synced;		// this stop: sync heard
++	uint8_t early_sample_ms, middle_sample_ms; // measured ages during a fast DMR stop
+ 	int8_t quiet_samples;	// fast DMR listen: early busy (-1), unread (0), early quiet (1), settled quiet too (2)
+ 	scan_cfg_t cfg;
+ 	// Where the scan started (CANCEL goes back there; priority revisits it). Dual watch keeps its two channels
+@@ -103,7 +104,7 @@ void scan_pause(scan_t *s, bool paused, uint32_t now_ms);
+ void scan_talked(scan_t *s, uint32_t now_ms);
+ 
+ // The next zone position of count, skipping nuisance-deleted and unusable ones, with priority revisits (SCAN_ZONE).
+-// -1 when nothing can be scanned
++// The last successful usable() call supplies the selected channel. Returns -1 when nothing can be scanned.
+ int scan_next_pos(scan_t *s, uint16_t count, scan_usable_fn usable, void *ctx);
+ // The next VFO frequency after hz by step inside [lo_hz, hi_hz], wrapping, skipping nuisance frequencies. 0 if none
+ uint32_t scan_next_hz(const scan_t *s, uint32_t hz, uint32_t step);
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 07d3397..65aba4b 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2535,7 +2535,7 @@ void ui_app_key(const input_event_t *ev)
+ 	input_event_t home_ev;
+ 	if (ev->action >= ACT_HOME_KEY_1 && ev->action <= ACT_HOME_KEY_4) {
+ 		home_ev = *ev;
+-		home_ev.action = ui_svc_home_key(ev->action, ev->gesture, sp == 0 && !ui_st.entry);
++		home_ev.action = ui_svc_home_key(ev->action, ev->gesture, sp == 0 && !ui_st.entry && !ptt_held);
+ 		if (home_ev.action == ACT_NONE)
+ 			return;
+ 		ev = &home_ev;
+@@ -2552,16 +2552,12 @@ void ui_app_key(const input_event_t *ev)
+ 		return;
+ 	}
+ 	// The monitor key on DMR, P25, NXDN and YSF: a short press toggles digital monitor (the radio core does it on the
+-	// release; the view follows). Its hold function (value 1 on the long press) runs there only: on FM holding the
+-	// key is the squelch break (#19)
++	// release; the view follows). A configured long action is separate from the raw monitor edges.
+ #if CONFIG_DMR
+ 	if (ev->action == ACT_MONITOR && ev->gesture == GESTURE_UP && ev->value == 0 &&
+ 	    digital_monitor_mode(view->ch.mode) && !view->monitor)
+ 		ui_toast(dmon_text(view->dmr.hear_all_latch));
+ #endif
+-	if (ev->gesture == GESTURE_LONG && ev->value != 0 && !digital_monitor_mode(view->ch.mode) &&
+-	    ev->action != ACT_MONITOR_TOGGLE && ev->action != ACT_SCAN_SKIP)
+-		return;
+ 	if (ev->action == ACT_PTT)
+ 		ptt_held = ev->gesture == GESTURE_DOWN;	// PTT sends only DOWN and UP (raw edges)
+ 	if (ev->action == ACT_PTT || ev->action == ACT_MONITOR || ev->action == ACT_TONE_BURST)
+diff --git a/docs/spec/dmr-voice.md b/docs/spec/dmr-voice.md
+index 6102aae..8fb6439 100644
+--- a/docs/spec/dmr-voice.md
++++ b/docs/spec/dmr-voice.md
+@@ -22,7 +22,7 @@ PTT always uses.
+ |---|---|
+ | Group (FLCO 0) | its talkgroup is the talk target's, all call (0xFFFFFF), in the channel's RX group list (listen list), the reply target's during the reply window, or hear all, "digital monitor" in the UI (the hear-all latch: the MONITOR key's press toggles it on a DMR channel, its release does nothing (#19); Quick 5; `radio_req_dmr_hear_all`; until the channel changes, DMR stops (a mode change), or BACK on Home; the end of a call doesn't end it. A zone or VFO scan started with it on keeps it on at every stop and latches it on the channel the scan ends on; turning it off during the scan ends it for the scan, [radio-features.md](radio-features.md) 2) |
+ | Private (FLCO 3) | addressed to our ID (the channel's DMR ID override, else the radio's), or all call, or hear all |
+-| Our own ID as source | not while we transmit or for `DMR_CALL_OWN_ECHO_MS` (700 ms) after our call ended or was cut short (the repeater's echo of it); later it is judged as any other call, so a parrot's playback of our call plays (#294). A terminator from our ID ends only the call with its LC, never another station's |
++| Our own ID as source | not while we transmit. Through a repeater or as an SFR user, also not for `DMR_CALL_OWN_ECHO_MS` (700 ms) after our call ended or was cut short (the repeater's echo of our call), unless the echo has already ended with its terminator. On plain simplex nothing echoes us, so the window does not apply: a hotspot's parrot can answer within 700 ms. Otherwise our ID is judged as any other call, so a parrot's playback of our call plays (#294). A terminator from our ID ends only the call with its LC, never another station's |
+ | Encrypted | only with a privacy key, and never after a PI header (section 5) |
+ 
+ A call that doesn't pass is shown as busy ("not played") while it lasts, and counts for polite channel access.
+diff --git a/drivers/rf/fd6818/fd6818.c b/drivers/rf/fd6818/fd6818.c
+index da81c2f..599200f 100644
+--- a/drivers/rf/fd6818/fd6818.c
++++ b/drivers/rf/fd6818/fd6818.c
+@@ -562,6 +562,11 @@ void fd6818_dmr_burst(fd6818_t *dev, bool tx, uint16_t rx_bw)
+ 	}
+ }
+ 
++bool fd6818_receiving_at(const fd6818_t *dev, uint32_t hz)
++{
++	return dev->state == FD6818_STATE_RX && hz != 0 && dev->freq_10hz == (hz + 5u) / 10u;
++}
++
+ void fd6818_dmr_burst_at(fd6818_t *dev, bool tx, uint16_t rx_bw, uint32_t hz)
+ {
+ 	if (hz != 0 && (hz + 5u) / 10u != dev->freq_10hz) {
+diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
+index d732a21..5509e97 100644
+--- a/drivers/rf/fd6818/fd6818.h
++++ b/drivers/rf/fd6818/fd6818.h
+@@ -299,6 +299,9 @@ void fd6818_dmr_burst(fd6818_t *dev, bool tx, uint16_t rx_bw);
+ // The same switch for a split channel (RX and TX frequencies differ, a repeater or duplex hotspot): the synthesizer is
+ // retuned to hz first, so the receiver listens on the RX frequency between bursts and a burst goes out on the TX
+ // frequency. hz already tuned (simplex): no extra frames
++// True when the last programmed state and synthesizer frequency both match the receive channel.
++bool fd6818_receiving_at(const fd6818_t *dev, uint32_t hz);
++
+ void fd6818_dmr_burst_at(fd6818_t *dev, bool tx, uint16_t rx_bw, uint32_t hz);
+ 
+ #endif
+diff --git a/tests/host/dmrCallTest.c b/tests/host/dmrCallTest.c
+index 07d30b7..f205187 100644
+--- a/tests/host/dmrCallTest.c
++++ b/tests/host/dmrCallTest.c
+@@ -2025,6 +2025,20 @@ static void test_rx_recheck_on_configure(void)
+ 	CHECK(V()->phase != DMR_CALL_PHASE_RX_VOICE && sink_log.begins == 0);
+ }
+ 
++// A repeater channel with the repeater up, so a key-up goes on air and ends as an over does (the echo window). The
++// caller's config stays as it was: a later setup() with it is the simplex channel it describes
++static void setup_repeater(const dmr_call_config_t *c)
++{
++	dmr_call_config_t r = *c;
++
++	r.rmo = true;
++	setup(&r);
++	sim.repeater = true;
++	sim.wake_repeater_on_csbk = true;
++	run_ms(180);
++	CHECK(V()->repeater_up);
++}
++
+ static void test_rx_filters(void)
+ {
+ 	dmr_call_config_t c = base_cfg();
+@@ -2093,7 +2107,7 @@ static void test_rx_filters(void)
+ 	CHECK(sink_log.begins == 0);
+ 
+ 	// Our own call echoed by a repeater right behind our terminator: not played (a parrot's later answer is, below)
+-	setup(&c);
++	setup_repeater(&c);
+ 	dmr_call_ptt(true);
+ 	run_ms(300);
+ 	dmr_call_ptt(false);
+@@ -2171,21 +2185,49 @@ static void test_rx_own_id_parrot(void)
+ 	rx_call(lc, 1, true, 0, 1, true, &frame);
+ 	CHECK(sink_log.begins == 1 && sink_log.ends == 1);
+ 
+-	// The repeater's echo right behind our terminator is still dropped; just after the window it plays
++	// Simplex (a hotspot): no repeater echoes us, so a parrot that answers at once plays. A hotspot turns around in a
++	// few hundred ms, inside the repeater's echo window
+ 	setup(&c);
+ 	own_call_then_idle();
+-	run_ms(DMR_CALL_OWN_ECHO_MS - 100);
++	run_ms(200);
+ 	mk_lc(lc, 0, TG_TALK, OWN_ID);
+ 	rx_call(lc, 1, true, 0, 1, true, &frame);
++	CHECK(sink_log.begins == 1 && sink_log.ends == 1);
++	CHECK(V()->state == DMR_CALL_STATE_IDLE);
++
++	// Through a repeater, its echo right behind our terminator is still dropped; just after the window it plays
++	setup_repeater(&c);
++	own_call_then_idle();
++	run_ms(DMR_CALL_OWN_ECHO_MS - 100);
++	rx_call(lc, 1, true, 0, 1, true, &frame);
+ 	CHECK(sink_log.begins == 0);
+-	setup(&c);
++	setup_repeater(&c);
+ 	own_call_then_idle();
+ 	run_ms(DMR_CALL_OWN_ECHO_MS + 50);
+ 	rx_call(lc, 1, true, 0, 1, true, &frame);
+ 	CHECK(sink_log.begins == 1);
+ 
++	// The echo's terminator closes the window: a parrot answering right after it, inside the window, plays
++	setup_repeater(&c);
++	own_call_then_idle();
++	run_ms(100);
++	rx_call(lc, 1, true, 0, 0, true, &frame);	// the echo: our headers and terminator, 240 ms
++	CHECK(sink_log.begins == 0 && V()->state == DMR_CALL_STATE_IDLE);
++	run_ms(100);
++	rx_call(lc, 1, true, 0, 1, true, &frame);	// the parrot, 440 ms after our call ended
++	CHECK(sink_log.begins == 1 && sink_log.ends == 1);
++	// ... but an echo that only fades (its terminator lost) keeps the window open. The parrot comes once the echo has
++	// faded (DMR_CALL_FADE_MS), so its headers start a new call rather than join the echo, still inside the window
++	setup_repeater(&c);
++	own_call_then_idle();
++	rx_call(lc, 1, true, 0, 0, false, &frame);
++	run_ms(370);
++	CHECK(V()->state == DMR_CALL_STATE_IDLE);
++	rx_call(lc, 1, true, 0, 1, true, &frame);	// the parrot, 550 ms after our call ended
++	CHECK(sink_log.begins == 0);
++
+ 	// A call cut short (the modem refused a burst) is echoed as well: dropped
+-	setup(&c);
++	setup_repeater(&c);
+ 	dmr_call_ptt(true);
+ 	run_ms(300);
+ 	sim.reject_next = true;
+@@ -3533,6 +3575,22 @@ static void test_sfr_user(void)
+ 	for (unsigned i = 0; i < sim.air_count; i++)
+ 		CHECK(sim.air[i].sync == DMR_SYNC_TS1);
+ 
++	// The SFR repeats our own over on the outbound slot right after our terminator: our echo, not played. Without
++	// the SFR role the repeat's slot is dropped anyway (the first case above)
++	{
++		uint8_t own[9];
++
++		mk_lc(own, DMR_FLCO_GROUP_VOICE, TG_LIST, OWN_ID);
++		setup(&c);
++		own_call_then_idle();
++		run_ms(100);
++		sfr_rx_call(own, 0, 0);	// the repeat: headers and terminator, 330 ms
++		CHECK(sink_log.begins == 0);
++		// ... a parrot right after the repeat's terminator, inside the window, plays
++		sfr_rx_call(own, 1, 0);
++		CHECK(sink_log.begins == 1 && sink_log.ends == 1);
++	}
++
+ 	// The repeater's hang heard just now (idle bursts with TS2 sync): keyed in step with its slots, on TS1
+ 	setup(&c);
+ 	{
+diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
+index 07519b2..62fb9de 100644
+--- a/tests/host/fd6818Test.c
++++ b/tests/host/fd6818Test.c
+@@ -718,13 +718,16 @@ static void test_burst_split(void)
+ 		reset_chip();
+ 		fd6818_attach_variant(&dev, bus(), vars[i]);
+ 		fd6818_set_freq(&dev, 443700000u);
++		CHECK(!fd6818_receiving_at(&dev, 443700000u)); // programmed, still idle
+ 		chip.n = 0;
+ 		fd6818_dmr_burst_at(&dev, true, FD6818_BW_DMR, 448700000u);
++		CHECK(!fd6818_receiving_at(&dev, 443700000u) && !fd6818_receiving_at(&dev, 448700000u));
+ 		CHECK(chip.regs[0x38] == (uint16_t)(44870000u & 0xFFFFu) && chip.regs[0x39] == (44870000u >> 16));
+ 		CHECK(chip.log[0].reg == 0x30 && chip.log[0].val == 0);	// idle first, then the frequency
+ 		CHECK(chip.log[chip.n - 1].reg == 0x30 || chip.log[chip.n - 1].reg == 0x52);
+ 		chip.n = 0;
+ 		fd6818_dmr_burst_at(&dev, false, FD6818_BW_DMR, 443700000u);
++		CHECK(fd6818_receiving_at(&dev, 443700000u) && !fd6818_receiving_at(&dev, 448700000u));
+ 		CHECK(chip.regs[0x38] == (uint16_t)(44370000u & 0xFFFFu) && chip.regs[0x39] == (44370000u >> 16));
+ 		// Already on that frequency (simplex, or the second burst of a pair on one frequency): only the switch
+ 		int n_switch = chip.n;
+@@ -765,6 +768,13 @@ static void test_setup_b(void)
+ 	CHECK(chip.regs[0x47] == 0x0140 && chip.regs[0x48] == 0xB2F5);
+ 	fd6818_attach_variant(&dev, bus(), &fd6818_variant_b_dmr_b2f8);
+ 	fd6818_set_mode(&dev, FD6818_MODE_DMR);
++	const uint32_t ext_rx[] = { 512000000u, 769012500u, 851012500u, 1120000000u };
++	for (unsigned i = 0; i < sizeof ext_rx / sizeof ext_rx[0]; i++) {
++		fd6818_set_freq(&dev, ext_rx[i]);
++		fd6818_set_state(&dev, FD6818_STATE_RX);
++		uint32_t word = ((uint32_t)chip.regs[FD6818_REG_FREQ_HI] << 16) | chip.regs[FD6818_REG_FREQ_LO];
++		CHECK(word == ext_rx[i] / 10u && fd6818_receiving_at(&dev, ext_rx[i]));
++	}
+ 	CHECK(chip.regs[0x47] == 0x6943 && chip.regs[0x48] == 0xB2F8);	// the lower DMR level
+ 	{
+ 		const fd6818_variant_t *a = &fd6818_variant_b, *b = &fd6818_variant_b_dmr_b2f8;
+diff --git a/tests/host/keyassignTest.c b/tests/host/keyassignTest.c
+index 975ad46..d87d3b3 100644
+--- a/tests/host/keyassignTest.c
++++ b/tests/host/keyassignTest.c
+@@ -429,6 +429,15 @@ int main(void)
+ 	test_burst_lock();
+ 	test_board_defaults();
+ 	test_home_keys();
++	const keymap_entry_t digit = { 3, ACT_DIGIT_3, ACT_DIGIT_3, false, false, 0 };
++	keymap_entry_t digit_map = digit;
++	uint16_t slots[KEYASSIGN_SLOTS] = { 0 };
++	keyassign_set(slots, 2, true, KEYFN_SCAN);
++	keyassign_build_home(&digit_map, 1, &digit.bit, 1, 2, slots);
++	CHECK(input_dtmf_digit(&digit_map) == '3');
++	CHECK(keyassign_home_event(digit_map.long_action, GESTURE_LONG, true, &digit, 1, &digit.bit, 1, 2, slots) == ACT_SCAN);
++	CHECK(keyassign_home_event(digit_map.short_action, GESTURE_PRESS, true, &digit, 1, &digit.bit, 1, 2, slots) == ACT_DIGIT_3);
++	CHECK(keyassign_home_event(digit_map.long_action, GESTURE_LONG, false, &digit, 1, &digit.bit, 1, 2, slots) == ACT_DIGIT_3);
+ 	printf("# keyassignTest: %d checks, %s\n", checks, failures ? "FAILED" : "PASSED");
+ 	return failures ? 1 : 0;
+ }
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 623bfd3..de28afe 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13678,6 +13678,22 @@ int main(int argc, char **argv)
+ 	test_squelch();
+ 	test_monitor_toggle();
+ 	test_fm_squelch_level_one_margin();
++#if CONFIG_AM_RX
++	setup_codeplug();
++	start();
++	sm.view.am = true;
++	uint8_t am_threshold = radio_sm_squelch_open_below(sm.view.squelch);
++	rx_signal(am_threshold - 1, true);
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_IDLE && !hw.audio);
++	rx_signal(am_threshold + 1, true);
++	poll_for(RADIO_POLL_MS);
++	rx_signal(am_threshold - 1, true);
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_IDLE && !hw.audio);
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_RX && hw.audio);
++#endif
+ 	test_dm32_fm_squelch();
+ 	test_channel_squelch();
+ 	test_parked_kind();
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+index 64a35d2..7a5ad57 100644
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -336,6 +336,7 @@ board_t board = {
+ // ---- fake codeplug: one zone of 7 channels ----
+ #define NCH 8
+ static channel_t chans[NCH + 1];
++static unsigned channel_reads[NCH + 1];
+ static bool used[NCH + 1];
+ static zone_t zone;
+ 
+@@ -352,6 +353,7 @@ bool codeplug_channel(uint16_t n, channel_t *out)
+ 	if (n < 1 || n > NCH || !used[n]) {
+ 		return false;
+ 	}
++	channel_reads[n]++;
+ 	*out = chans[n];
+ 	return true;
+ }
+@@ -1590,7 +1592,9 @@ static void test_zone_scan_timing_options(void)
+ 		CHECK(sm.view.zone_pos == 1);
+ 		run(RADIO_POLL_MS);
+ 		CHECK(sm.view.zone_pos == 4);
++		memset(channel_reads, 0, sizeof(channel_reads));
+ 		run(ms);
++		CHECK(channel_reads[sm.zone.channels[5]] == 1); // candidate and tuned channel share the flash read
+ 		CHECK(sm.view.zone_pos == 5 && sm.view.ch.mode == RADIO_MODE_DMR);
+ 		uint16_t dmr_ms = ms < RADIO_SCAN_DMR_DWELL_MS ? RADIO_SCAN_DMR_DWELL_MS : ms;
+ 		run(dmr_ms - RADIO_POLL_MS);
+@@ -1617,6 +1621,37 @@ static void test_fast_dmr_scan(void)
+ 			CHECK(sm.view.zone_pos == 5 && sm.scan.phase == SCAN_PH_PROBE);
+ 		}
+ 	}
++	// With scheduler jitter, silence is conclusive at 55 ms only when every circular gap is short enough.
++	for (unsigned i = 0; i < 2; i++) {
++		start();
++		req(RREQ_ZONE_POS, 4);
++		req(RREQ_SCAN, RSCAN_ZONE);
++		uint32_t tuned = now;
++		now = tuned + 12;
++		radio_sm_tick(&sm, now);
++		now = tuned + (i ? 26 : 29);
++		radio_sm_poll(&sm, now);
++		now = tuned + 55;
++		radio_sm_poll(&sm, now);
++		CHECK(sm.view.zone_pos == (i ? 5 : 6));
++	}
++	// Repeat the faster, jittered schedule for every alignment of an on-air voice slot.
++	for (uint8_t phase = 0; phase < 60; phase++) {
++		start();
++		req(RREQ_ZONE_POS, 4);
++		signal_on(0, 438500000, 120, no_tone);
++		hw.sig[0].tdma = true;
++		hw.sig[0].phase_ms = phase;
++		req(RREQ_SCAN, RSCAN_ZONE);
++		uint32_t tuned = now;
++		now = tuned + 12;
++		radio_sm_tick(&sm, now);
++		now = tuned + 29;
++		radio_sm_poll(&sm, now);
++		now = tuned + 55;
++		radio_sm_poll(&sm, now);
++		CHECK(sm.view.zone_pos == 5);
++	}
+ 	// Delay the modem tick past the early sample. The two regular polls cannot prove silence.
+ 	start();
+ 	req(RREQ_ZONE_POS, 4);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 0fd2400..e0b2eac 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1473,6 +1473,8 @@ static const flow_t flows_k[] = {
+ 	{ "K a key set to power, long", "", "long:powerkey", "power=5", 1, false },
+ 	{ "K a key set to the next zone", "", "zone+", "zone=1", 1, false },
+ 	{ "K a key set to the previous zone", "", "zone-", "zone=2", 1, false },
++	{ "K scan on a raw Monitor hold on FM", "down", "rawlong:scankey", "scanning=1", 1, false },
++	{ "K scan on a raw Monitor hold on DMR", "", "rawlong:scankey", "scanning=1", 1, false },
+ 	{ "K a key set to scan, from a menu", "ok 7", "scankey", "scanning=1", 1, false },
+ 	{ "K scan skip without scan", "", "skipkey", "scanning=0 toast=Not_scanning", 1, false },
+ 	{ "K scan skip before any signal", "scankey", "skipkey", "scanning=1 toast=Nothing_to_skip_yet", 1, false },
