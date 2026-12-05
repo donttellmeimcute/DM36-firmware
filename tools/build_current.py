@@ -334,6 +334,8 @@ def prepare(tree, dstar=False, board='dm32'):
 	run('git', 'apply', '--binary', PATCH_DIR / 'black-orange-theme.patch', cwd=tree)
 	if dstar:
 		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-tx-eq.patch', cwd=tree)
+	if board == 'dm36':
+		run('git', 'apply', '--binary', '-C0', ROOT / 'integration/dm36/receive-audio-and-lock.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 

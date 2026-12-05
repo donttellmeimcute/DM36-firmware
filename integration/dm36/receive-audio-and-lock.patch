@@ -1,0 +1,1068 @@
+diff --git a/boards/dm32/diag_dm32.c b/boards/dm32/diag_dm32.c
+index 986a18e..a7405c5 100644
+--- a/boards/dm32/diag_dm32.c
++++ b/boards/dm32/diag_dm32.c
+@@ -71,6 +71,8 @@ bool dm32_diag_line(uint8_t i, char *buf, uint8_t len)
+ 		put_u(&o, d.noise_raw);
+ 		put(&o, " fm ");
+ 		put_u(&o, d.fm_noise);
++		if (d.ext_lock >= 0)
++			put(&o, d.ext_lock ? " PLL+" : " PLL-");
+ 		break;
+ 	case 2:
+ 		dm32_radio_diag(&d);
+diff --git a/boards/dm32/dm32.h b/boards/dm32/dm32.h
+index 8a2648c..9fda8b1 100644
+--- a/boards/dm32/dm32.h
++++ b/boards/dm32/dm32.h
+@@ -52,6 +52,7 @@ void dm32_bcast_audio(bool on);	// the broadcast receiver's audio path (CONFIG_B
+ // --- Diagnostics (diag_dm32.c) ---
+ typedef struct {
+ 	uint16_t rssi_raw, noise_raw;	// FD6818 0x67 / 0x65 from the last status poll
++	int8_t ext_lock;		// extended RX PLL: 1 locked, 0 unlocked, -1 inapplicable
+ 	uint16_t fm_noise;		// HR_C7000 FM_SQL
+ 	uint32_t fd_writes;
+ 	char rf_setup;			// the RF section (hardware-dm32.md 8.10): A classic, B newer, - neither locked
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 1da28ab..e75e717 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -145,6 +145,7 @@ static volatile bool tx_uhf;
+ static volatile uint16_t tx_drive;	// DAC B value for the transmission
+ static pa_keyup_t ku;			// the transmission's DMR key-up, set before the RF task is armed
+ static uint16_t last_rssi_raw, last_noise_raw;
++static bool ext_pll_locked;
+ static bool pcm_on;		// a beep or DMR voice plays through the codec
+ static bool rx_audio;		// the squelch is open (the radio's audio hook)
+ #ifdef BOARD_VOLUME_HEADER
+@@ -575,9 +576,13 @@ static bool rx_tune(uint32_t hz, radio_bw_t bw, const subtone_t *tone, bool am,
+ #endif
+ 	}
+ 	// Extended UHF has no factory alignment. If the first tune misses lock, make a new RX transition.
+-	if (hz > 480000000u && !fd6818_pll_locked(&fd, RF_LOCK_MS)) {
+-		fd6818_set_freq(&fd, synth_hz(hz));
+-		fd6818_set_state(&fd, FD6818_STATE_RX);
++	if (hz > 480000000u) {
++		ext_pll_locked = fd6818_pll_locked(&fd, RF_LOCK_MS);
++		if (!ext_pll_locked) {
++			fd6818_set_freq(&fd, synth_hz(hz));
++			fd6818_set_state(&fd, FD6818_STATE_RX);
++			ext_pll_locked = fd6818_pll_locked(&fd, FD6818_LOCK_READS);
++		}
+ 	}
+ 	rx_hz = hz;
+ 	rx_bw = bw;
+@@ -838,15 +843,20 @@ static bool tx_dtmf(char digit)
+ 
+ static void status(radio_status_t *st)
+ {
+-	// Outside the aligned band, an unlocked receiver's noise and RSSI registers can look like a carrier.
+-	if (have_rx && rx_hz > 480000000u && !(fd6818_read(&fd, FD6818_REG_CSS_STATUS) & FD6818_CSS_PLL_LOCK)) {
+-		*st = (radio_status_t){ .rssi_dbm = -140, .noise = UINT8_MAX };
+-		return;
+-	}
+ 	uint16_t r67 = fd6818_read(&fd, FD_REG_RSSI);
+ 	uint16_t r65 = fd6818_read(&fd, FD_REG_NOISE);
+ 	last_rssi_raw = fd6818_rssi_raw(r67);
+ 	last_noise_raw = r65 & 0xFFu;
++	st->rx_unlocked = false;
++	if (have_rx && !asleep && !transmitting && rx_hz > 480000000u) {
++		bool lock_bit = (fd6818_read(&fd, FD6818_REG_CSS_STATUS) & FD6818_CSS_PLL_LOCK) != 0;
++		if (lock_bit != ext_pll_locked)
++			ext_pll_locked = fd6818_pll_locked(&fd, FD6818_LOCK_READS);
++		if (!ext_pll_locked) {
++			*st = (radio_status_t){ .rssi_dbm = -140, .noise = UINT8_MAX, .rx_unlocked = true };
++			return;
++		}
++	}
+ 	st->rssi_dbm = fd6818_rssi_dbm(r67);
+ 	st->noise = mode == RADIO_MODE_FM && have_rx && !asleep && !transmitting && !fd6818_am_on(&fd) ?
+ 		fd6818_dm32_fm_noise(r65, rx_hz) : fd6818_noise(r65);
+@@ -929,7 +939,7 @@ static void aprs_listen_route(bool on)
+ // DMR receive between words (BOARD_DMR_AMP_GATE): the amp goes off after AMP_GATE_HOLD quiet decoded frames and on
+ // at the first loud one, which is decoded ahead of its playback. Only while receive audio and its PCM alone hold it
+ #define AMP_GATE_PEAK	400	// a frame peak above this is speech; the decoder's silence peaks at 10-72
+-#define AMP_GATE_HOLD	15u	// quiet 20 ms frames before the amp goes off
++#define AMP_GATE_HOLD	6u	// bridge short gaps within words
+ static bool amp_gated;
+ static uint8_t amp_gate_quiet;
+ 
+@@ -968,8 +978,10 @@ void hrc_vocoder_rx_frame(const int16_t *pcm)
+ 	if (peak > AMP_GATE_PEAK) {
+ 		amp_gate_quiet = 0;
+ 		amp_gated = false;
+-	} else if (amp_gate_quiet < AMP_GATE_HOLD && ++amp_gate_quiet == AMP_GATE_HOLD && (amp_users & AMP_PCM)) {
+-		amp_gated = true;
++	} else {
++		if (amp_gate_quiet < AMP_GATE_HOLD)
++			amp_gate_quiet++;
++		amp_gated = amp_gate_quiet == AMP_GATE_HOLD;
+ 	}
+ 	amp_pin();
+ 	hrc_irq_restore(s);
+@@ -1103,6 +1115,7 @@ void dm32_bcast_audio(bool on)
+ 
+ void dm32_radio_diag(dm32_radio_diag_t *d)
+ {
++	d->ext_lock = have_rx && !asleep && !transmitting && rx_hz > 480000000u ? (ext_pll_locked ? 1 : 0) : -1;
+ 	d->rssi_raw = last_rssi_raw;
+ 	d->noise_raw = last_noise_raw;
+ 	d->fm_noise = hrc7000_fm_noise(&modem);
+diff --git a/boards/dm36/board.mk b/boards/dm36/board.mk
+index c292155..0e75330 100644
+--- a/boards/dm36/board.mk
++++ b/boards/dm36/board.mk
+@@ -5,7 +5,7 @@ include boards/dm32/board.mk
+ BOARD_DIRS := boards/dm36 $(BOARD_DIRS)
+ # The main-RAM build keeps variable-size application buffers out of undocumented modem SRAM.
+ MCU_DEFS := $(filter-out -DUI_RECENT_SECTION=% -DYSF_WX_SECTION=% -DUI_ZONE_WORK_SECTION=%,$(MCU_DEFS))
+-MCU_DEFS += -DBOARD_EXTERNAL_DESCRIPTOR -Iboards/dm36 -Iboards/dm32
++MCU_DEFS += -DP25_RX_DEFAULT_TRIM=2 -DBOARD_EXTERNAL_DESCRIPTOR -Iboards/dm36 -Iboards/dm32
+ LDSCRIPT := boards/dm36/memory.ld
+ # Preserve the 48 KiB stock bootloader (hardware-dm36.md 2).
+ APP_BASE := 0x0300C000
+diff --git a/boards/dm36/tests/receiveControlTest.c b/boards/dm36/tests/receiveControlTest.c
+index e00e4b6..619084f 100644
+--- a/boards/dm36/tests/receiveControlTest.c
++++ b/boards/dm36/tests/receiveControlTest.c
+@@ -139,7 +139,7 @@ static void test_dmr_amp_gate(void)
+ 	frames(400, AMP_GATE_HOLD - 1u);
+ 	assert(amplifier);
+ 	frames(72, 1);
+-	assert(!amplifier);	// 300 ms of quiet frames
++	assert(!amplifier);	// Sustained silence
+ 	frames(0, 50);
+ 	assert(!amplifier);
+ 	frames(-401, 1);
+@@ -158,7 +158,12 @@ static void test_dmr_amp_gate(void)
+ 	speaker_pcm(false);
+ 	audio(false);
+ 	assert(!amplifier);
+-	frames(0, AMP_GATE_HOLD);
++	frames(0, AMP_GATE_HOLD); // The decoder primed silence before the PCM output opened.
++	speaker_pcm(true);
++	assert(!amplifier);
++	frames(401, 1);
++	assert(amplifier);
++	speaker_pcm(false);
+ 	amp(AMP_BCAST, true);
+ 	assert(amplifier);	// no call: the broadcast receiver is untouched
+ 	amp(AMP_BCAST, false);
+diff --git a/core/debuglink/debuglink_view.c b/core/debuglink/debuglink_view.c
+index cfd3fad..9ad056f 100644
+--- a/core/debuglink/debuglink_view.c
++++ b/core/debuglink/debuglink_view.c
+@@ -161,7 +161,7 @@ static void core_section(const radio_view_t *v, dl_text_t *t)
+ 	dl_text(t, "\n");
+ 	dl_text(t, "temporary=%u\ntemp=0x%03x\n", v->temporary, v->temp);
+ 	dl_text(t, "squelch=%u\nmonitor=%u\ntone_ok=%u\n", v->squelch, v->monitor, v->tone_ok);
+-	dl_text(t, "rssi_dbm=%d\nnoise=%u\n", v->rssi_dbm, v->noise);
++	dl_text(t, "rssi_dbm=%d\nnoise=%u\nrx_unlocked=%u\n", v->rssi_dbm, v->noise, v->rx_unlocked);
+ 	dl_text(t, "tx_elapsed_ms=%u\ntot_s=%u\n", (unsigned)v->tx_elapsed_ms, v->tot_s);
+ 	dl_text(t, "last_rx_ms=%u\nlast_tx_ms=%u\ntx_auto=%u\nwakes=%u\n", (unsigned)v->last_rx_ms,
+ 		(unsigned)v->last_tx_ms, v->tx_auto, radio_view_wakes(v));
+diff --git a/core/dmr/call/dmr_call.c b/core/dmr/call/dmr_call.c
+index 4df82fa..674e4b1 100644
+--- a/core/dmr/call/dmr_call.c
++++ b/core/dmr/call/dmr_call.c
+@@ -636,7 +636,7 @@ static void rx_end(uint32_t now)
+ // terminator did end it). Only the books: it plays as any late entry does
+ static bool rx_resuming(const uint8_t lc[DMR_LC_BYTES], const dmr_burst_t *b, uint32_t now)
+ {
+-	return !elapsed(now, s.last_call_end_ms, s.call_end_seen, DMR_CALL_RESUME_MS) && b->ts == s.call_ts &&
++	return !elapsed(now, s.last_call_end_ms, s.call_end_seen, DMR_CALL_RESUME_MS) && (!s.call_ts || b->ts == s.call_ts) &&
+ 	       memcmp(lc, s.call_lc, DMR_LC_BYTES) == 0 &&
+ 	       (!s.term_seen || elapsed(now, s.term_ms, true, DMR_CALL_RESUME_MS) ||
+ 		memcmp(lc, s.term_lc, DMR_LC_BYTES) != 0);
+@@ -669,7 +669,7 @@ static void rx_lc(const uint8_t lc[DMR_LC_BYTES], const dmr_burst_t *b, bool lat
+ 	}
+ 
+ 	memcpy(s.call_lc, lc, DMR_LC_BYTES);
+-	s.call_ts = b->ts;
++	s.call_ts = ts_known(b) || sfr_user() ? b->ts : 0;
+ 	s.last_rx_ms = now;
+ 	if (new_talker) {
+ 		dmr_ta_reset(&s.ta);
+diff --git a/core/p25/p25Voice.c b/core/p25/p25Voice.c
+index 79f8dcb..5718323 100644
+--- a/core/p25/p25Voice.c
++++ b/core/p25/p25Voice.c
+@@ -30,7 +30,7 @@ static imbe_mem_t dec;			// the decoder's pointers into mem
+ static imbe_enc_mem_t enc;		// the encoder's: the decoder's prediction state and scratch, its own history
+ 
+ // Queue: producer the provider's task (head), consumer the audio callback (tail)
+-static uint8_t rx_head, rx_tail, rx_prime;
++static uint8_t rx_head, rx_tail, rx_prime, rx_default_trim;
+ // Call boundaries, written by the provider's task only: a start bumps the sequence, an end copies it
+ static uint8_t rx_seq, rx_end_seq;
+ 
+@@ -286,7 +286,7 @@ void p25VoiceAudioBlock(const int16_t *mic, int16_t *spk, void *ctx)
+ 			imbe_dec_init(&dec);
+ 		}
+ 		rx_block(spk);
+-		digital_rx_trim_apply(spk);
++		digital_rx_trim_apply_default(spk, rx_default_trim);
+ 	}
+ 	p25_voice_mixer_t mix = LOAD(mixer);
+ 	if (mix != NULL && mix(spk)) {
+@@ -307,11 +307,12 @@ void p25VoiceInit(const hal_audio_t *audio)
+ 	aud = audio;
+ }
+ 
+-void p25VoiceBegin(p25_voice_mem_t *m, uint8_t frames_per_burst)
++void p25VoiceBegin(p25_voice_mem_t *m, uint8_t frames_per_burst, uint8_t default_trim)
+ {
+ 	// The stream is stopped (p25VoiceEnd) and the engine not started: nothing else touches this state now
+ 	rx_head = rx_tail = 0;
+ 	rx_prime = frames_per_burst;
++	rx_default_trim = default_trim;
+ 	rx_seq = rx_end_seq = 0;
+ 	tx_head = tx_tail = 0;
+ 	tx_gen = cb_tx_gen = 0;
+diff --git a/core/p25/p25Voice.h b/core/p25/p25Voice.h
+index 50c3739..95a995b 100644
+--- a/core/p25/p25Voice.h
++++ b/core/p25/p25Voice.h
+@@ -82,7 +82,7 @@ typedef struct {
+ // The board's PCM audio (NULL: frames are counted, nothing plays). Once, at start-up
+ void p25VoiceInit(const hal_audio_t *audio);
+ // Start on mem (radio task, before p25_engine_begin); the stream starts with the first call (p25VoicePoll)
+-void p25VoiceBegin(p25_voice_mem_t *mem, uint8_t frames_per_burst);
++void p25VoiceBegin(p25_voice_mem_t *mem, uint8_t frames_per_burst, uint8_t default_trim);
+ // Radio task, every tick while P25 runs: starts the audio stream once a call is heard
+ void p25VoicePoll(void);
+ void p25VoicePause(void);	// stop PCM before the RF provider switches clocks, keeping codec memory
+diff --git a/core/radio/digital_rx_trim.c b/core/radio/digital_rx_trim.c
+index 99b3ba7..f772ca1 100644
+--- a/core/radio/digital_rx_trim.c
++++ b/core/radio/digital_rx_trim.c
+@@ -132,10 +132,12 @@ static void agc_block(int16_t *speaker, bool both)
+ 	}
+ }
+ 
+-void digital_rx_trim_apply(int16_t *speaker)
++void digital_rx_trim_apply_default(int16_t *speaker, uint8_t default_step)
+ {
+ 	uint8_t step = __atomic_load_n(&level, __ATOMIC_RELAXED);
+ 
++	if (step == 0)
++		step = default_step;
+ 	if (step != agc.seen) {
+ 		agc.seen = step;
+ 		agc_reset();
+@@ -164,4 +166,9 @@ void digital_rx_trim_apply(int16_t *speaker)
+ 		speaker[i] = (int16_t)(sample < 0 ? -scaled : scaled);
+ 	}
+ }
++
++void digital_rx_trim_apply(int16_t *speaker)
++{
++	digital_rx_trim_apply_default(speaker, 0);
++}
+ #endif
+diff --git a/core/radio/digital_rx_trim.h b/core/radio/digital_rx_trim.h
+index 08bf89c..3c4038f 100644
+--- a/core/radio/digital_rx_trim.h
++++ b/core/radio/digital_rx_trim.h
+@@ -37,9 +37,15 @@ static inline int8_t digital_rx_trim_db(uint8_t stored)
+ void digital_rx_trim_set(uint8_t step);
+ // Apply to one decoded receive block before any UI sounds are mixed into it.
+ void digital_rx_trim_apply(int16_t *speaker);
++void digital_rx_trim_apply_default(int16_t *speaker, uint8_t default_step);
+ // The gain an Auto setting last applied, Q8 (256 = unity); 256 in every other setting. For tests and diagnostics
+ uint16_t digital_rx_trim_auto_gain(void);
+ #else
++static inline void digital_rx_trim_apply_default(int16_t *speaker, uint8_t default_step)
++{
++	(void)speaker;
++	(void)default_step;
++}
+ static inline void digital_rx_trim_apply(int16_t *speaker)
+ {
+ 	(void)speaker;
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 07e88a5..18485fe 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -483,6 +483,7 @@ typedef struct {
+ #if CONFIG_MONITOR_SCAN
+ 	radio_monitor_view_t monitor_scan;
+ #endif
++	bool rx_unlocked;	// sampled at the receive frequency
+ 	bool tone_ok;		// the RX tone or code is heard (debounced; true when the channel has no RX tone)
+ 	int16_t rssi_dbm;
+ #if CONFIG_RSSI_GRAPH
+diff --git a/core/radio/radio_p25.c b/core/radio/radio_p25.c
+index 8daee33..8ee46ce 100644
+--- a/core/radio/radio_p25.c
++++ b/core/radio/radio_p25.c
+@@ -84,6 +84,9 @@ static p25_mem_t own_mem;
+ #endif
+ 
+ #if CONFIG_IMBE
++#ifndef P25_RX_DEFAULT_TRIM
++#define P25_RX_DEFAULT_TRIM 0
++#endif
+ #define SILENCE		imbe_silence
+ #else
+ // No decoder in the build: the silence frame (pitch code 216) for what the engine sends
+@@ -734,7 +737,7 @@ bool radio_p25_begin(const channel_t *ch, uint16_t number, uint32_t own_id)
+ 	load_key(mem, &cfg);
+ #endif
+ #if CONFIG_IMBE
+-	p25VoiceBegin(&mem->voice, P25_VOICE_PRIME);
++	p25VoiceBegin(&mem->voice, P25_VOICE_PRIME, P25_RX_DEFAULT_TRIM);
+ 	hooks = p25VoiceHooks();
+ #endif
+ #if CONFIG_AIR_AES
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 320f1a3..22ae16d 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -1057,6 +1057,12 @@ static bool tune(radio_sm_t *sm, uint32_t now_ms)
+ #if CONFIG_SFR_CWID
+ 	cw_cancel(sm);		// the repeater's ID: the board is set up for the channel below
+ #endif
++	sm->view.rx_unlocked = false;
++	// Drop the old analog route before reprogramming the RF or switching demodulators.
++	if (sm->audio_out > 0) {
++		sm->audio_out = 0;
++		board.radio->audio(false);
++	}
+ 	end_reception(sm, now_ms);
+ #if CONFIG_AM_RX
+ 	sm->view.vfo_am = sm->view.vfo && (sm->vfo_am_mask & (1u << sm->view.vfo_index));
+@@ -11780,7 +11786,7 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 		return;
+ 	}
+ #endif
+-	radio_status_t st;
++	radio_status_t st = { 0 };
+ #if CONFIG_RSSI_GRAPH
+ 	sm->view.rssi_sample_hz = 0;
+ #endif
+@@ -11879,6 +11885,10 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	if ((ambeVoiceReplayFlags() & AMBE_REPLAY_PLAYING) && replay_carrier(sm, &st))
+ 		ambeVoiceReplayCancel();
+ #endif
++	if (st.rx_unlocked != sm->view.rx_unlocked) {
++		sm->view.rx_unlocked = st.rx_unlocked;
++		changed(sm);
++	}
+ 	sm->view.rssi_dbm = rssi_held(sm, st.rssi_dbm);
+ #if CONFIG_RSSI_GRAPH
+ 	if (own_rx && !sm->hotspot && !sm->view.scan && sm->view.state != RS_TX && st.rssi_dbm < 0) {
+@@ -12060,10 +12070,10 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	bool holds = !sm->view.am_unavailable && (listening || (sm->view.tone_ok && (sq == 0 || st.noise < close_below)));
+ 
+ #if CONFIG_AM_RX
+-	bool marginal_am = sm->view.am && sm->view.state == RS_IDLE && sq && opens &&
+-			   (unsigned)st.noise + RADIO_SQL_HYST_DB >= open_below;
+-	opens = opens && (!marginal_am || sm->am_open_pending);
+-	sm->am_open_pending = marginal_am;
++	// A single noise sample while AM gain settles can look like a strong carrier.
++	bool confirm_am = sm->view.am && sm->view.state == RS_IDLE && sq && opens;
++	opens = opens && (!confirm_am || sm->am_open_pending);
++	sm->am_open_pending = confirm_am;
+ #endif
+ 	if (sm->view.state == RS_IDLE) {
+ 		if (opens) {
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 536ae84..4514367 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -458,7 +458,7 @@ static bool voice_start(uint8_t path)
+ 
+ 		if (mem == NULL)
+ 			return false;
+-		p25VoiceBegin(mem, YSF_BLOCKS);
++		p25VoiceBegin(mem, YSF_BLOCKS, 0);
+ 		return true;
+ 	}
+ #endif
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 44c1b75..5ec0909 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -2452,6 +2452,11 @@ msgctxt "CHAN_LABEL_TX_TONE"
+ msgid "TX CTCSS/DCS"
+ msgstr "CTCSS/DCS TX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_LOW_DEVIATION"
++msgid "Low deviation"
++msgstr "Desviación baja"
++
+ #: core/ui/ui_menus.c
+ msgctxt "WORD_TONE_BURST"
+ msgid "Tone burst"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 357fb7a..603ce5f 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -2452,6 +2452,11 @@ msgctxt "CHAN_LABEL_TX_TONE"
+ msgid "TX CTCSS/DCS"
+ msgstr "CTCSS/DCS TX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_LOW_DEVIATION"
++msgid "Low deviation"
++msgstr "Faible déviation"
++
+ #: core/ui/ui_menus.c
+ msgctxt "WORD_TONE_BURST"
+ msgid "Tone burst"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 8bb8cfe..70a123e 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -2452,6 +2452,11 @@ msgctxt "CHAN_LABEL_TX_TONE"
+ msgid "TX CTCSS/DCS"
+ msgstr "CTCSS/DCS TX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_LOW_DEVIATION"
++msgid "Low deviation"
++msgstr "Deviazione ridotta"
++
+ #: core/ui/ui_menus.c
+ msgctxt "WORD_TONE_BURST"
+ msgid "Tone burst"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index e749880..0531da1 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -2454,6 +2454,11 @@ msgctxt "CHAN_LABEL_TX_TONE"
+ msgid "TX CTCSS/DCS"
+ msgstr "发射亚音"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_LOW_DEVIATION"
++msgid "Low deviation"
++msgstr "低频偏"
++
+ #: core/ui/ui_menus.c
+ msgctxt "WORD_TONE_BURST"
+ msgid "Tone burst"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 65aba4b..763fce7 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -69,7 +69,7 @@ static uint8_t sp;			// stack[sp] is on screen; stack[0] is Home
+ static uint32_t toast_until, entry_last, last_refresh, now;
+ #if CONFIG_VOLUME_BAR
+ static uint32_t volbar_until;
+-static int8_t knob_seen;		// the knob's last level (percent) the UI saw, -1 = none yet: no bar for the first
++static int8_t knob_seen;		// the knob's last displayed step the UI saw, -1 = none yet: no bar for the first
+ #endif
+ static bool dirty = true;
+ static uint32_t draws;
+@@ -2883,9 +2883,9 @@ static void knob_moved(const radio_view_t *v)
+ #if CONFIG_VOLUME_BAR
+ __attribute__((noinline)) static void knob_tick(const radio_view_t *v)
+ {
+-	int8_t lvl = v->volume_src == RVOL_KNOB ? v->volume : -1;
++	int8_t lvl = v->volume_src == RVOL_KNOB && v->volume >= 0 ? (int8_t)radio_volume_step_of((uint8_t)v->volume) : -1;
+ 	if (lvl >= 0 && knob_seen >= 0 && lvl != knob_seen) {
+-		ui_st.volbar = (int8_t)radio_volume_step_of((uint8_t)lvl);
++		ui_st.volbar = lvl;
+ 		volbar_until = now + VOLUME_MS;
+ 		wake_req = true;
+ 		dirty = true;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 5c98ffb..0ee2539 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -2761,7 +2761,7 @@ static const ui_scr_def_t chlist_screen = {
+ 
+ enum { CE_NAME, CE_NUMBER, CE_MODE, CE_CODE, CE_RATE, CE_DEST, CE_TRUNK, CE_URCALL, CE_RPT1, CE_RPT2,
+        CE_RX, CE_TX, CE_POWER, CE_RX_ONLY, CE_BW, CE_RX_TONE, CE_TX_TONE, CE_VOX,
+-       CE_BURST,
++       CE_LOW_DEV, CE_BURST,
+        CE_ANI, CE_ANI_SEND, CE_ANI_ID, CE_ANI_DECODE,	// an FM channel's signaling ID (MDC-1200): its type, when it is sent, the ID, decode
+        CE_CC, CE_TS, CE_CONTACT, CE_LIST, CE_ID, CE_DMO, CE_CRC_DIAG, CE_BEEP, CE_ALIAS1, CE_ALIAS2, CE_TOT, CE_SCAN, CE_ECO,
+        CE_DMR_PRIVACY, CE_DMR_KEY, CE_AES, CE_NXDN_SCRAMBLER,
+@@ -2923,6 +2923,7 @@ static bool ced_air_changed(uint8_t r)
+ 	if (ced_is_ysf(&ced_ch))
+ 		return r == CE_CODE ? a->ysf.rx_dgid != b->ysf.rx_dgid || a->ysf.tx_dgid != b->ysf.tx_dgid :
+ 		       r == CE_RATE ? a->ysf.dt != b->ysf.dt :
++		       r == CE_LOW_DEV ? a->ysf.narrow != b->ysf.narrow :
+ 		       r == CE_DEST ? strcmp(a->ysf.dest, b->ysf.dest) != 0 : false;
+ #endif
+ #if CONFIG_M17
+@@ -2950,7 +2951,7 @@ static bool ced_changed(uint8_t r)
+ 	if (r >= CE_ZONES)
+ 		return false;
+ #if CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_DSTAR
+-	if (r == CE_CODE || r == CE_RATE || r == CE_DEST || r == CE_TRUNK || r == CE_NXDN_SCRAMBLER ||
++	if (r == CE_CODE || r == CE_RATE || r == CE_LOW_DEV || r == CE_DEST || r == CE_TRUNK || r == CE_NXDN_SCRAMBLER ||
+ 	    (r >= CE_URCALL && r <= CE_RPT2) ||
+ 	    (r == CE_AES && (ced_is_p25(&ced_ch) || ced_is_nxdn(&ced_ch))))
+ 		return ced_air_changed(r);
+@@ -3375,8 +3376,8 @@ static void ced_build(void)
+ 			continue;
+ 		bool air_row = air && !dstar && ((!m17 && ((r == CE_CONTACT && CONFIG_DMR) || r == CE_ID)) || (r == CE_DMO && p25) ||
+ 				       (r == CE_CODE && !into) || (r == CE_RATE && (nxdn || ysf) && !into) ||
+-				       (r == CE_DEST && (ysf || m17) && !into) || (r == CE_TRUNK && nxdn && !into));
+-		if (r == CE_CODE || r == CE_RATE || r == CE_DEST || r == CE_TRUNK ? !air_row : air && (fm_only || (dmr_only && !air_row)))
++				       (r == CE_LOW_DEV && ysf && !into) || (r == CE_DEST && (ysf || m17) && !into) || (r == CE_TRUNK && nxdn && !into));
++		if (r == CE_CODE || r == CE_RATE || r == CE_LOW_DEV || r == CE_DEST || r == CE_TRUNK ? !air_row : air && (fm_only || (dmr_only && !air_row)))
+ 			continue;
+ 		if (nfm && (r == CE_TX_TONE || r == CE_VOX || r == CE_BURST || r == CE_TX ||
+ 			    r == CE_RX_ONLY || r == CE_POWER || r == CE_TOT))
+@@ -3611,7 +3612,7 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ 		TRX(CHAN_LABEL_RX, "RX"), TRX(CHAN_LABEL_TX, "TX"), TRN(LABEL_POWER, "Power"),
+ 		TRN(WORD_RX_ONLY, "RX only"), TRN(CHAN_LABEL_BANDWIDTH, "Bandwidth"),
+ 		TRN(CHAN_LABEL_RX_TONE, "RX CTCSS/DCS"), TRN(CHAN_LABEL_TX_TONE, "TX CTCSS/DCS"), TRX(WORD_VOX, "VOX"),
+-		TRN(WORD_TONE_BURST, "Tone burst"),
++		TRN(CHAN_LABEL_LOW_DEVIATION, "Low deviation"), TRN(WORD_TONE_BURST, "Tone burst"),
+ 		TRN(CHAN_LABEL_ID_TYPE, "ID type"), TRN(CHAN_LABEL_SEND_ID, "Send ID"), TRN(CHAN_LABEL_OWN_ID, "Own ID"),
+ 		TRN(CHAN_LABEL_DECODE_IDS, "Decode IDs"),
+ 		TRN(CHAN_LABEL_COLOR_CODE, "Color code"),
+@@ -3708,6 +3709,11 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ 	case CE_CODE:
+ 		sb_ced_code(&b, ch, editing);
+ 		break;
++#if CONFIG_YSF
++	case CE_LOW_DEV:
++		sb_str(&b, ced_air.ysf.narrow ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
++		break;
++#endif
+ 	case CE_RATE:
+ #if CONFIG_YSF
+ 		if (ced_is_ysf(ch)) {
+@@ -4021,7 +4027,7 @@ static bool ced_write(uint16_t num, bool as_new)
+ 	if (ced_is_p25(&ced_ch) || ced_is_nxdn(&ced_ch) || ced_is_ysf(&ced_ch) || ced_is_m17(&ced_ch)) {
+ 		if (ced_ch.kind != ced_orig.kind || ced_ch.mode != ced_orig.mode)
+ 			return ui_svc_write_channel_air_own(num, &ced_ch, ced_src, &ced_air);
+-		if (ced_air_changed(CE_CODE) || ced_air_changed(CE_RATE) || ced_air_changed(CE_DEST) || ced_air_changed(CE_TRUNK) ||
++		if (ced_air_changed(CE_CODE) || ced_air_changed(CE_RATE) || ced_air_changed(CE_LOW_DEV) || ced_air_changed(CE_DEST) || ced_air_changed(CE_TRUNK) ||
+ 		    ced_air_changed(CE_AES) || ced_air_changed(CE_NXDN_SCRAMBLER))
+ 			return ui_svc_write_channel_air(num, &ced_ch, ced_src, &ced_air);
+ 	}
+@@ -4612,6 +4618,11 @@ static void chinfo_select(uint16_t i, bool hold)
+ #endif
+ 		break;
+ #endif
++#if CONFIG_YSF
++	case CE_LOW_DEV:
++		ced_air.ysf.narrow = !ced_air.ysf.narrow;
++		break;
++#endif
+ #if CONFIG_NXDN || CONFIG_YSF
+ 	case CE_RATE:
+ #if CONFIG_YSF
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 9a33c1a..65fae6d 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -783,9 +783,12 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+             else
+                 gfx_icon_battery(rx, by, bw, bh, s->battery_pct, sfg, bc);
+ 		}
+-		int sw = bh + 4;
++		bool unlocked = v->rx_unlocked && st != RS_TX;
++		int sw = unlocked ? gfx_text_width(f, "PLL?") : bh + 4;
+ 		rx -= sw + f->w / 2;
+-        if (factory_ui_enabled())
++		if (unlocked)
++			gfx_text(f, rx, ty, "PLL?", swarn);
++		else if (factory_ui_enabled())
+             factory_signal(rx, by - 1, sw, bh + 1, v->rssi_dbm, sfg,
+                            filled ? sfg : ui_col.rx, filled ? ui_col.idle : ui_col.line);
+         else
+diff --git a/core/ysf/ysf_codeplug.c b/core/ysf/ysf_codeplug.c
+index 7ad6906..96a9d95 100644
+--- a/core/ysf/ysf_codeplug.c
++++ b/core/ysf/ysf_codeplug.c
+@@ -49,7 +49,7 @@ void ysf_conv_decode(const uint8_t *b, int len, ysf_conv_t *out)
+ 
+ 	out->dt = (uint8_t)(f & YSF_CP_DT_MASK);
+ 	// Older firmware stored low deviation for DN and V/D-1. Hotspots default to normal deviation.
+-	out->narrow = false;
++	out->narrow = (f & (YSF_CP_EXPLICIT_DEV | YSF_CP_NARROW)) == (YSF_CP_EXPLICIT_DEV | YSF_CP_NARROW);
+ 	if (rx > YSF_CP_DGID_MAX)
+ 		rx = 0;			// any DG-ID
+ 	out->rx_dgid = rx;
+@@ -77,7 +77,7 @@ void ysf_conv_encode(const ysf_conv_t *c, uint8_t out[YSF_CP_CONV_LEN])
+ {
+ 	uint8_t rx = c->rx_dgid <= YSF_CP_DGID_MAX ? c->rx_dgid : 0u;
+ 
+-	out[0] = c->dt & YSF_CP_DT_MASK;
++	out[0] = (uint8_t)((c->dt & YSF_CP_DT_MASK) | (c->narrow ? YSF_CP_EXPLICIT_DEV | YSF_CP_NARROW : 0u));
+ 	out[1] = rx;
+ 	out[2] = c->tx_dgid == rx ? 0u : (uint8_t)(YSF_CP_TX_DGID_SET | (c->tx_dgid & YSF_CP_DGID_MAX));
+ 	if (c->dest[0] == '\0' || strcmp(c->dest, YSF_CP_DEST_ALL) == 0)
+diff --git a/core/ysf/ysf_codeplug.h b/core/ysf/ysf_codeplug.h
+index f4188aa..0d91c7a 100644
+--- a/core/ysf/ysf_codeplug.h
++++ b/core/ysf/ysf_codeplug.h
+@@ -17,6 +17,7 @@
+ // A conventional channel's parameter block (2)
+ #define YSF_CP_CONV_LEN		13u
+ #define YSF_CP_DT_MASK		0x03u	// byte 0 bits 0-1: the data type (YSF_DT_*)
++#define YSF_CP_EXPLICIT_DEV	0x08u	// bit 3 distinguishes a user choice from old data-type-derived settings
+ #define YSF_CP_NARROW		0x04u	// legacy bit 2: older writers selected low deviation
+ 
+ // The radio-wide identity record (1): three call signs of 10 ASCII characters each
+diff --git a/core/ysf/ysf_rx.c b/core/ysf/ysf_rx.c
+index 82a7e0d..110b447 100644
+--- a/core/ysf/ysf_rx.c
++++ b/core/ysf/ysf_rx.c
+@@ -75,7 +75,7 @@ static void rx_lost(void *ctx)
+ 	.bw = RADIO_BW_12K5, \
+ 	.sync_every_syms = YSF_FRAME_DIBITS, \
+ 	.sync_any_syms = YSF_FRAME_DIBITS, \
+-	.idle = 0xD4, \
++	.idle = 0x77, \
+ 	.nsyncs = 1, \
+ 	.sync = { { .id = 0, .nsyms = 20, .max_errs = 2, .frame_at = 0, \
+ 		    .syms = { 0xD4, 0x71, 0xC9, 0x63, 0x4D } } }
+diff --git a/docs/spec/hardware-dm36.md b/docs/spec/hardware-dm36.md
+index d057b13..86209c9 100644
+--- a/docs/spec/hardware-dm36.md
++++ b/docs/spec/hardware-dm36.md
+@@ -64,7 +64,7 @@ PTB15 selects the audio source and PTB14 follows the radio mode. The FD6818 AF o
+ 
+ ### 9.2 DMR receive hiss
+ 
+-In DMR the FD6818 AF output stays on because the modem demodulates it, and it also reaches the speaker amplifier after the volume control. With the amplifier on and no speech, the speaker line measured -55 dBFS. Muting the FD6818 AF output, or turning the amplifier off, brought it to the -97 dBFS floor. Cutting the codec output mid-call removed the voice but not the hiss. The board turns the amplifier off after 15 decoded voice frames (300 ms) whose peaks stay at or below 400, and back on at the first louder frame. The decoder's silent frames peak at 10–72. The gate applies only while DMR receive audio alone holds the amplifier.
++In DMR the FD6818 AF output stays on because the modem demodulates it, and it also reaches the speaker amplifier after the volume control. With the amplifier on and no speech, the speaker line measured -55 dBFS. Muting the FD6818 AF output, or turning the amplifier off, brought it to the -97 dBFS floor. Cutting the codec output mid-call removed the voice but not the hiss. The board turns the amplifier off after six decoded voice frames whose peaks stay at or below 400, and back on at the first louder frame. The decoder's silent frames peak at 10–72. The gate applies only while DMR receive audio alone holds the amplifier.
+ 
+ ### 9.3 ADC connections
+ 
+diff --git a/docs/spec/ysf-codeplug.md b/docs/spec/ysf-codeplug.md
+index c724d0a..9897117 100644
+--- a/docs/spec/ysf-codeplug.md
++++ b/docs/spec/ysf-codeplug.md
+@@ -35,7 +35,7 @@ The tag ([channel-modes.md](channel-modes.md) 2): no system, flag bit 0 transmit
+ 
+ | Offset | Size | Field |
+ |---|---|---|
+-| 0 | 1 | Bits 0-1 DT: 0 V/D mode 1, 1 Data FR, 2 V/D mode 2 (DN), 3 Voice FR (VW). Bit 2 is the legacy low-deviation flag. Current editors write 0. Bits 3-7: 0 |
++| 0 | 1 | Bits 0-1 DT: 0 V/D mode 1, 1 Data FR, 2 V/D mode 2 (DN), 3 Voice FR (VW). Bits 2 and 3 together select low deviation. Older records with only bit 2 use normal deviation. Bits 4–7 are reserved. |
+ | 1 | 1 | RX DG-ID, 0 to 127; 0 = any DG-ID (2.1). Above 127 reads as 0 |
+ | 2 | 1 | TX DG-ID: bit 7 set = bits 6-0 hold it (0 to 127); clear = the RX DG-ID |
+ | 3 | 10 | Destination call sign (Dest), 10 ASCII, space padded; all spaces (or all zero) reads as `ALL` |
+@@ -72,7 +72,7 @@ DT is what the channel transmits, and the voice path it expects: V/D mode 1 and
+ AMBE+2 parameter bits per 20 ms block), Data FR carries data, Voice FR carries full-rate voice, which this build
+ receives and sends with the voice blocks zero ([ysf.md](ysf.md) 4). Reception takes any DT: a frame's own DT
+ decides its voice path. Dev is the deviation of the channel, Wide (2700 Hz) or Narrow (1350 Hz), for transmit and
+-receive alike. The radio uses the normal 2700 Hz profile for every user-selectable YSF data type. Older memories also use this profile when opened. The radio and the CPS clear the legacy low-deviation bit when writing the channel parameters.
++receive alike. The DM-36 defaults to 2700 Hz for all data types. Select Low deviation on a stored channel to use 1350 Hz. Both editors preserve this choice across a data type change. Memories written before the explicit deviation flag default to 2700 Hz.
+ 
+ ### 2.3 Call signs
+ 
+diff --git a/docs/spec/ysf.md b/docs/spec/ysf.md
+index e0c0a28..4a3e7a4 100644
+--- a/docs/spec/ysf.md
++++ b/docs/spec/ysf.md
+@@ -189,7 +189,7 @@ any call starts; a DG-ID change mid-call ends the old call.
+ ## 8. The channel kind
+ 
+ The VFO defaults to DN (V/D mode 2). Quick's Mode tile offers one YSF entry;
+-its DT tile cycles V/D-1, DN and VW (with full-rate voice in the build). These formats share the normal C4FM deviation (outer symbols ±2700 Hz), a 12.5 kHz channel and FICH Dev 0. The VFO holds the selected format in RAM. Memories keep their own data type, including Data FR, and use the same RF profile.
++its DT tile cycles V/D-1, DN and VW (with full-rate voice in the build). These formats share the normal C4FM deviation (outer symbols ±2700 Hz), a 12.5 kHz channel and FICH Dev 0. The VFO holds the selected format in RAM. Memories keep their own data type, including Data FR. A memory with Low deviation enabled uses ±1350 Hz and FICH Dev 1.
+ 
+ The radio glue is written: `RADIO_MODE_YSF`, `CODEPLUG_KIND_YSF` (kind 6),
+ `core/radio/radio_ysf.c`, the channel editor rows, the mode row, dual watch,
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index f7b7af8..84ca568 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -432,7 +432,7 @@ Host tested only: it has not been tried on air against a real YSF radio yet.
+ 
+ A YSF channel comes from the radio (the VFO: in YSF, open **Channels**, **New channel from current settings** and save it), a zone shared by another radio, or a codeplug written in the web editor. The channel keeps the data type, the DG-IDs and the destination. The source, downlink and uplink call signs are the radio's own, not the channel's.
+ 
+-- Home and the channel editor show **YSF**. Select the **Data type** for the desired voice or data format. Existing memories use the same normal-deviation profile as the VFO.
++- Home and the channel editor show **YSF**. Select the **Data type** for the desired voice or data format. Match **Low deviation** to the hotspot. Leave it **Off** for MMDVMHost <code>LowDeviation=0</code>, or turn it **On** for <code>LowDeviation=1</code> and save the channel. Older memories default to Off. Changing from DN to VW preserves this setting.
+ - Saving the channel as FM or DMR removes its YSF settings: the radio asks first ("Save as FM?").
+ - **DG-ID** (0-127), **Data type** (V/D-1, Data FR, DN, VW) and **Destination** (up to 10 characters) are in the channel's settings. DG-ID 0 receives every DG-ID. The call signs the radio sends (source, downlink, uplink) are set only from a computer for now (`rfoundry_debug.py radio ysf`).
+ - Scan stops on YSF channels and holds on a call you would hear there, at a deviation the radio can receive. Dual watch takes one as A or B.
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+index 7a547cc..9030134 100644
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -26,6 +26,7 @@ typedef struct {
+ 	uint8_t noise;		// chip noise reading, larger = more noise (1 dB units where the chip allows); UINT8_MAX when it can't hear
+ 	bool carrier;		// the chip's own squelch says carrier (if it has one)
+ 	bool tone_ok;		// the RX sub-audio tone or code matches (true when none is set)
++	bool rx_unlocked;	// receiver confirmed its synthesizer is unlocked
+ } radio_status_t;
+ 
+ typedef struct {
+diff --git a/site/static/js/codeplug/csv.js b/site/static/js/codeplug/csv.js
+index 3149e1e..644e3bc 100644
+--- a/site/static/js/codeplug/csv.js
++++ b/site/static/js/codeplug/csv.js
+@@ -451,7 +451,7 @@ export const TABLES = {
+ 				} },
+ 			{ header: "YSF DT", key: "ysfDt", aliases: ["YSF Data Type", "Data Type"], ...ysfField("dt", asWord(YSF_FORMATS, DT_VD1), (p) => YSF_FORMATS[p.dt]) },
+ 			{ header: "Deviation", key: "ysfNarrow", aliases: ["YSF Deviation"],
+-				...ysfField("narrow", (s) => { asWord(YSF_DEVIATIONS)(s); return false; }, () => "Wide") },
++				...ysfField("narrow", (s) => asWord(YSF_DEVIATIONS)(s) === "narrow", (p) => p.narrow ? "Narrow" : "Wide") },
+ 			{ header: "RX DG-ID", key: "ysfRxDgid", aliases: ["Receive DG-ID", "YSF RX DG-ID"], ...ysfField("rxDgid", asInt(0, DGID_MAX, 0), (p) => String(p.rxDgid)) },
+ 			{ header: "TX DG-ID", key: "ysfTxDgid", aliases: ["Transmit DG-ID", "YSF TX DG-ID"], ...ysfField("txDgid", asInt(0, DGID_MAX, 0), (p) => String(p.txDgid), (p) => p.rxDgid) },
+ 			{ header: "Destination", key: "ysfDest", aliases: ["YSF Destination"], ...ysfField("dest", asYsfDest, (p) => p.dest) },
+diff --git a/site/static/js/codeplug/mode_ysf.js b/site/static/js/codeplug/mode_ysf.js
+index de7b125..335019c 100644
+--- a/site/static/js/codeplug/mode_ysf.js
++++ b/site/static/js/codeplug/mode_ysf.js
+@@ -7,7 +7,7 @@
+ 
+ import { u8, grow } from "./modebytes.js";
+ 
+-export const DGID_MAX = 127, TX_DGID_SET = 0x80, DT_MASK = 0x03, NARROW = 0x04;
++export const DGID_MAX = 127, TX_DGID_SET = 0x80, DT_MASK = 0x03, NARROW = 0x04, EXPLICIT_DEV = 0x08;
+ export const DT_VD1 = 0, DT_DATA_FR = 1, DT_VD2 = 2, DT_VW = 3;
+ export const CALLSIGN_LEN = 10, DEST_ALL = "ALL";
+ 
+@@ -38,7 +38,7 @@ export function decodeConv(b) {
+ 	const dt = f & DT_MASK;
+ 	return {
+ 		dt,
+-		narrow: false,
++		narrow: (f & (NARROW | EXPLICIT_DEV)) === (NARROW | EXPLICIT_DEV),
+ 		rxDgid: rx,
+ 		txDgid: (t & TX_DGID_SET) !== 0 ? t & DGID_MAX : rx,
+ 		// a destination of all spaces or all zeros reads as ALL
+@@ -50,7 +50,7 @@ export function encodeConv(p, prev = null) {
+ 	const v = grow(prev, 13);
+ 	const rx = p.rxDgid >= 0 && p.rxDgid <= DGID_MAX ? p.rxDgid : 0;
+ 	const dt = p.dt & DT_MASK;
+-	v[0] = (v[0] & ~(DT_MASK | NARROW)) | dt;
++	v[0] = (v[0] & ~(DT_MASK | NARROW | EXPLICIT_DEV)) | dt | (p.narrow ? NARROW | EXPLICIT_DEV : 0);
+ 	v[1] = rx;
+ 	v[2] = p.txDgid === rx ? 0 : TX_DGID_SET | (p.txDgid & DGID_MAX);
+ 	packCall(v, 3, !p.dest || p.dest === DEST_ALL ? DEST_ALL : p.dest);
+@@ -87,6 +87,7 @@ export const ysfKind = {
+ 	encode: encodeConv,
+ 	fields: () => [
+ 		{ key: "dt", label: "editor.ysf.dt", type: "select", options: () => [[DT_VD1, "editor.ysf.dt_vd1"], [DT_DATA_FR, "editor.ysf.dt_data"], [DT_VD2, "editor.ysf.dt_dn"], [DT_VW, "editor.ysf.dt_vw"]] },
++		{ key: "narrow", label: "editor.ysf.dev", type: "select", options: () => [[false, "editor.ysf.dev_wide"], [true, "editor.ysf.dev_narrow"]] },
+ 		dgidField("rxDgid", "editor.ysf.rx_dgid", { help: "editor.ysf.dgid_any" }),
+ 		// blank: the RX DG-ID
+ 		dgidField("txDgid", "editor.ysf.tx_dgid", { blank: (p) => p.rxDgid }),
+diff --git a/site/tests/csv.test.mjs b/site/tests/csv.test.mjs
+index af3582a..10976a8 100644
+--- a/site/tests/csv.test.mjs
++++ b/site/tests/csv.test.mjs
+@@ -86,7 +86,7 @@ test("YSF channels keep their channel mode, voice fields and transmit permission
+ 	const channels = decode(encode(imported)).channels;
+ 	assert.deepEqual(channels.map(({ kind, tagTx, params }) => ({ kind, tagTx, params })), [
+ 		{ kind: 6, tagTx: false, params: { dt: 3, narrow: false, rxDgid: 17, txDgid: 45, dest: "CQCQCQ" } },
+-		{ kind: 6, tagTx: true, params: { dt: 2, narrow: false, rxDgid: 3, txDgid: 3, dest: "ALL" } },
++		{ kind: 6, tagTx: true, params: { dt: 2, narrow: true, rxDgid: 3, txDgid: 3, dest: "ALL" } },
+ 	]);
+ });
+ 
+diff --git a/site/tests/modes.test.mjs b/site/tests/modes.test.mjs
+index f34bffe..6ac8a8d 100644
+--- a/site/tests/modes.test.mjs
++++ b/site/tests/modes.test.mjs
+@@ -613,14 +613,14 @@ test("YSF: channel and the call signs round-trip; unknown bytes are kept", () =>
+ 	const d = decode(img);
+ 	const a = d.channels.find((c) => c.name === "YSF Ops");
+ 	assert.equal(a.kind, 6);
+-	assert.deepEqual(a.params, { dt: 2, narrow: false, rxDgid: 127, txDgid: 5, dest: "XE1ARS" });
++	assert.deepEqual(a.params, { dt: 2, narrow: true, rxDgid: 127, txDgid: 5, dest: "XE1ARS" });
+ 	assert.equal(a.tagTx, true);
+ 	assert.equal(a.mode, "dmr");
+ 	assert.equal(a.rxOnly, true, "the record is the safe stand-in");
+ 	assert.deepEqual(d.modeSettings[6], { src: "XE1ARS", down: "", up: "" });
+ 	assert.deepEqual(encode(d).bytes, img.bytes);
+ 	const e = area(img);
+-	assert.equal(hexOf(decodeTag(getValue(e, MODE_KEY.tag + a.number - 1)).params), "027F8558453141525320202020");
++	assert.equal(hexOf(decodeTag(getValue(e, MODE_KEY.tag + a.number - 1)).params), "0E7F8558453141525320202020");
+ 	assert.equal(hexOf(getValue(e, MODE_KEY.setting + 6)), "584531415253202020202020202020202020202020202020202020202020");
+ 	// a longer block keeps its tail through an edit
+ 	const key = MODE_KEY.tag + a.number - 1;
+@@ -628,7 +628,7 @@ test("YSF: channel and the call signs round-trip; unknown bytes are kept", () =>
+ 	const d2 = decode(img);
+ 	d2.channels.find((c) => c.name === "YSF Ops").params.txDgid = 9;
+ 	const t = decodeTag(getValue(area(encode(d2)), key)).params;
+-	assert.equal(hexOf(t), "027F8958453141525320202020AB");
++	assert.equal(hexOf(t), "0E7F8958453141525320202020AB");
+ 	// blank call signs write no record
+ 	d2.modeSettings[6] = { src: "", down: "", up: "" };
+ 	assert.equal(getValue(area(encode(d2)), MODE_KEY.setting + 6), null);
+diff --git a/site/tests/ysf-deviation.test.mjs b/site/tests/ysf-deviation.test.mjs
+index 3e259de..48b08c7 100644
+--- a/site/tests/ysf-deviation.test.mjs
++++ b/site/tests/ysf-deviation.test.mjs
+@@ -21,23 +21,23 @@ test("All YSF formats clear the legacy low-deviation flag", () => {
+ 	}
+ });
+ 
+-test("CSV and channel edits keep normal deviation when the data type changes", () => {
++test("Explicit low deviation survives CSV, channel edits and a binary round trip", () => {
+ 	const m = empty();
+ 	const csv = "Name,Mode,RX Frequency,YSF DT,Deviation,TX DG-ID\nFusion,YSF,435.000,DN,Narrow,7\n";
+ 	assert.deepEqual(importTable(m, csv, "channels").problems, []);
+ 	const ch = m.channels[0];
+-	assert.equal(ch.params.narrow, false);
++	assert.equal(ch.params.narrow, true);
+ 	const fields = channelForm(m, key => key, { features: "YSF" });
+-	assert.ok(!fields.some(f => f.key === "k6.narrow"));
++	assert.ok(fields.some(f => f.key === "k6.narrow"));
+ 	const dtField = fields.find(f => f.key === "k6.dt");
+ 	for (const dt of [3, 0, 1, 2]) {
+ 		dtField.set(ch, dt);
+-		assert.equal(ch.params.narrow, false);
++		assert.equal(ch.params.narrow, true);
+ 		const [header, row] = parse(exportTable(m, "channels"));
+-		assert.equal(row[header.indexOf("Deviation")], "Wide");
++		assert.equal(row[header.indexOf("Deviation")], "Narrow");
+ 		const saved = decode(encode(m)).channels[0];
+ 		assert.equal(saved.params.dt, dt);
+-		assert.equal(saved.params.narrow, false);
++		assert.equal(saved.params.narrow, true);
+ 		assert.equal(saved.params.txDgid, 7);
+ 	}
+ });
+diff --git a/tests/host/dmrCallTest.c b/tests/host/dmrCallTest.c
+index f205187..8f80664 100644
+--- a/tests/host/dmrCallTest.c
++++ b/tests/host/dmrCallTest.c
+@@ -2590,6 +2590,10 @@ static void test_monitor_both_slots(void)
+ 	rx_voice(1, 5, 2, DMR_SYNC_MS, &frame, NULL, false);
+ 	run_ms(60);
+ 	CHECK(V()->rx_cc == 5 && V()->rx_ts == 0);
++	unsigned played = sink_log.frames;
++	rx_voice(2, 5, 1, DMR_SYNC_MS, &frame, NULL, false); // modem relabeled an unnumbered simplex slot
++	run_ms(60);
++	CHECK(sink_log.frames == played + 3 && V()->rx_ts == 0);
+ }
+ 
+ static void test_modem_color_code(void)
+diff --git a/tests/host/p25VoiceTest.c b/tests/host/p25VoiceTest.c
+index d8fe553..24e27b2 100644
+--- a/tests/host/p25VoiceTest.c
++++ b/tests/host/p25VoiceTest.c
+@@ -68,7 +68,7 @@ static void begin(void)
+ 	p25VoiceResetStats();
+ 	running = spk_on = false;
+ 	starts = stops = 0;
+-	p25VoiceBegin(&vmem, P25_VOICE_PRIME);
++	p25VoiceBegin(&vmem, P25_VOICE_PRIME, 0);
+ }
+ 
+ static void testPlayback(void)
+@@ -128,16 +128,17 @@ static void testPlayback(void)
+ }
+ 
+ #if CONFIG_DIGITAL_RX_TRIM
+-static void testRxTrim(void)
++static void testRxTrim(uint8_t manual, uint8_t expected)
+ {
+ 	int16_t mic[AUDIO_BLOCK_SAMPLES] = { 0 }, spk[AUDIO_BLOCK_SAMPLES];
+ 	uint32_t peak = 0;
+ 	p25_voice_stats_t stats;
+ 
+ 	begin();
++	p25VoiceBegin(&vmem, P25_VOICE_PRIME, 2);
+ 	hk->rx_start(NULL, NULL);
+ 	ldu(0);
+-	digital_rx_trim_set(DIGITAL_RX_TRIM_MAX);
++	digital_rx_trim_set(manual);
+ 	for (int i = 0; i < P25_VOICE_LEAD + P25_VOICE_FRAMES; i++) {
+ 		p25VoiceAudioBlock(mic, spk, NULL);
+ 		for (unsigned j = 0; j < AUDIO_BLOCK_SAMPLES; j++) {
+@@ -147,7 +148,7 @@ static void testRxTrim(void)
+ 		}
+ 	}
+ 	p25VoiceGetStats(&stats);
+-	CHECK(peak > 0 && peak == stats.rx_peak >> DIGITAL_RX_TRIM_MAX,
++	CHECK(peak > 0 && peak == stats.rx_peak >> expected,
+ 	      "attenuated speaker peak %u, decoder peak %u", (unsigned)peak, (unsigned)stats.rx_peak);
+ 	digital_rx_trim_set(0);
+ 	p25VoiceEnd();
+@@ -417,7 +418,9 @@ int main(void)
+ 	hk = p25VoiceHooks();
+ 	testPlayback();
+ #if CONFIG_DIGITAL_RX_TRIM
+-	testRxTrim();
++	testRxTrim(0, 2);
++	testRxTrim(2, 2);
++	testRxTrim(DIGITAL_RX_TRIM_MAX, DIGITAL_RX_TRIM_MAX);
+ #endif
+ 	testCallSequenceWrap();
+ 	testBadAndOverflow();
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index ec5c37c..f5faefe 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -68,6 +68,7 @@ static struct {
+ 	radio_bw_t rx_bw;
+ 	subtone_t rx_tone;
+ 	int rx_calls;
++	bool audio_at_tune;
+ 	radio_bw_t tx_bw;
+ 	subtone_t tx_tone;
+ 	int tx_calls;
+@@ -101,6 +102,7 @@ static bool r_rx(uint32_t hz, radio_bw_t bw, const subtone_t *t)
+ 	if (scan_failed_hz && hz == scan_failed_hz)
+ 		return false;
+ #endif
++	hw.audio_at_tune = hw.audio;
+ 	hw.rx_hz = hz;
+ 	hw.rx_bw = bw;
+ 	hw.rx_tone = *t;
+@@ -9411,6 +9413,7 @@ static void test_nxdn_vfo_scan_am(void)
+ 		req(RREQ_VFO_SET, 173987500);
+ 		req(RREQ_VFO_STEP_SIZE, 12500);
+ 		radio_req_vfo_mode(RADIO_MODE_NXDN, variant);
++		req(RREQ_MONITOR, 0);
+ 		req(RREQ_SCAN, RSCAN_VFO);
+ 		CHECK(sm.scan.lo_hz == 137000000 && sm.scan.hi_hz == 174000000);
+ 		for (uint32_t elapsed = 0; elapsed < 1200; elapsed += RADIO_POLL_MS) {
+@@ -9418,6 +9421,7 @@ static void test_nxdn_vfo_scan_am(void)
+ 			CHECK(sm.view.scan == SCAN_VFO && sm.view.ch.mode == RADIO_MODE_NXDN && !sm.view.am);
+ 			CHECK((sm.view.ch.vfo_digital & VFO_DIG_NXDN_MASK) == variant && radio_nxdn_running());
+ 			CHECK(hw.rx_hz >= 137000000);
++			CHECK(sm.scan_hear_all && sm.view.dmr.hear_all);
+ 		}
+ 		CHECK(hw.rx_hz < 140000000);  // wrapped without tuning any AM frequencies
+ 		req(RREQ_SCAN, RSCAN_STOP);
+@@ -12468,7 +12472,8 @@ static void test_ysf_quick(void)
+ 	req(RREQ_ZONE_POS, 2);
+ 	run(100);
+ 	CHECK(sm.view.channel_number == 3 && sm.view.ch.mode == RADIO_MODE_YSF && radio_ysf_running());
+-	CHECK(radio_ysf_in_force(&s) && s.rx_dgid == 7 && s.tx_dgid == 7 && strcmp(s.dest, "CQ") == 0);
++	CHECK(radio_ysf_in_force(&s) && s.narrow && s.rx_dgid == 7 && s.tx_dgid == 7 && strcmp(s.dest, "CQ") == 0);
++	CHECK(sm.view.ysf.flags & RADIO_YSF_NARROW);
+ 	CHECK(!(sm.view.temp & RADIO_TEMP_AIR));
+ 
+ 	// A DG-ID for now: 00 to 99 as on a Yaesu (100 is refused), both directions; 00 hears every DG-ID
+@@ -12506,7 +12511,7 @@ static void test_ysf_quick(void)
+ 	CHECK(radio_ysf_in_force(&s) && s.rx_dgid == 42 && s.tx_dgid == 42 && strcmp(s.dest, "XE1XYZ") == 0);
+ 	// ... and the fields Quick didn't touch kept theirs
+ 	ysf_conv_cfg_t cc;
+-	CHECK(ysf_conv_load(3, &chans[3], &cc) && cc.conv.dt == YSF_DT_VD_MODE2 && !cc.conv.narrow);
++	CHECK(ysf_conv_load(3, &chans[3], &cc) && cc.conv.dt == YSF_DT_VD_MODE2 && cc.conv.narrow);
+ 	CHECK(strcmp(cc.id.src, "XE1ABC") == 0);
+ 	kv_t3_clear();
+ 	cp_radio_name = "";
+@@ -13745,7 +13750,7 @@ int main(int argc, char **argv)
+ 	start();
+ 	sm.view.am = true;
+ 	uint8_t am_threshold = radio_sm_squelch_open_below(sm.view.squelch);
+-	rx_signal(am_threshold - 1, true);
++	rx_signal(0, true);	// One apparently strong sample after a tune.
+ 	poll_for(RADIO_POLL_MS);
+ 	CHECK(sm.view.state == RS_IDLE && !hw.audio);
+ 	rx_signal(am_threshold + 1, true);
+@@ -13755,6 +13760,14 @@ int main(int argc, char **argv)
+ 	CHECK(sm.view.state == RS_IDLE && !hw.audio);
+ 	poll_for(RADIO_POLL_MS);
+ 	CHECK(sm.view.state == RS_RX && hw.audio);
++	req(RREQ_VFO, 1);
++	CHECK(!hw.audio_at_tune);
++	hw.st.rx_unlocked = true;
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.rx_unlocked);
++	hw.st.rx_unlocked = false;
++	poll_for(RADIO_POLL_MS);
++	CHECK(!sm.view.rx_unlocked);
+ #endif
+ 	test_dm32_fm_squelch();
+ 	test_channel_squelch();
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index e528c56..2106bef 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2272,6 +2272,7 @@ static void volume_bar_checks(void)
+ 	static const struct { const char *name, *script, *expect; } cases[] = {
+ 		{ "a turn shows the level", "knob:50 knob:75", "volbar=12 shows=Vol wake=1 screen=home" },
+ 		{ "power-up: none", "knob:50", "volbar=-1" },
++		{ "two percent of jitter within a step", "knob:50 knob:52 knob:50", "volbar=-1" },
+ 		{ "the same level: none", "knob:50 wait:4000 knob:50", "volbar=-1" },
+ 		{ "down to silent", "knob:50 knob:0", "volbar=0" },
+ 		{ "a whisper is not silent", "knob:50 knob:1", "volbar=1" },
+@@ -2321,7 +2322,8 @@ static void volume_bar_checks(void)
+ 				break;
+ 			}
+ 			n += (size_t)w;
+-			since = pct != level ? wait : since + wait;
++			since = radio_volume_step_of((uint8_t)pct) != radio_volume_step_of((uint8_t)level) ?
++				wait : since + wait;
+ 			level = pct;
+ 		}
+ 		int step = level == 0 ? 0 : (level * RADIO_VOLUME_MAX + 50) / 100;
+diff --git a/tests/host/ysfCodeplugTest.c b/tests/host/ysfCodeplugTest.c
+index 4b69567..f3e8bef 100644
+--- a/tests/host/ysfCodeplugTest.c
++++ b/tests/host/ysfCodeplugTest.c
+@@ -147,7 +147,7 @@ static void test_conv_load(void)
+ 	CHECK(codeplug_kind_built(CODEPLUG_KIND_YSF));
+ 
+ 	CHECK(ysf_conv_load(10, &c, &cfg));
+-	CHECK(cfg.conv.dt == YSF_DT_VD_MODE2 && !cfg.conv.narrow && cfg.conv.rx_dgid == 127 && cfg.conv.tx_dgid == 5 &&
++	CHECK(cfg.conv.dt == YSF_DT_VD_MODE2 && cfg.conv.narrow && cfg.conv.rx_dgid == 127 && cfg.conv.tx_dgid == 5 &&
+ 	      strcmp(cfg.conv.dest, "XE1ARS") == 0);
+ 	// No radio-wide record yet: the call signs are empty
+ 	CHECK(cfg.id.src[0] == '\0' && cfg.id.down[0] == '\0' && cfg.id.up[0] == '\0');
+@@ -188,13 +188,13 @@ static void test_conv_load(void)
+ 	CHECK(codeplug_channel(11, &c) && ysf_conv_load(11, &c, &cfg) && cfg.conv.dt == YSF_DT_VD_MODE2 &&
+ 	      !cfg.conv.narrow && cfg.conv.rx_dgid == 127 && cfg.conv.tx_dgid == 5 &&
+ 	      strcmp(cfg.conv.dest, "XE1ARS") == 0);
+-	// Saving selects normal deviation, even with a stale value from an older editor.
++	// An explicit deviation survives saves independently of the data type.
+ 	for (uint8_t dt = 0; dt <= YSF_DT_VOICE_FR; dt++) {
+ 		for (unsigned narrow = 0; narrow <= 1; narrow++) {
+ 			ysf_conv_t saved = { .dt = dt, .narrow = narrow != 0, .rx_dgid = 127, .tx_dgid = 5, .dest = "G3LJL" };
+ 			CHECK(ysf_conv_save(11, &c, &saved));
+ 			CHECK(codeplug_channel(11, &c) && ysf_conv_load(11, &c, &cfg));
+-			CHECK(cfg.conv.dt == dt && !cfg.conv.narrow && cfg.conv.rx_dgid == 127 &&
++			CHECK(cfg.conv.dt == dt && cfg.conv.narrow == (narrow != 0) && cfg.conv.rx_dgid == 127 &&
+ 			      cfg.conv.tx_dgid == 5 && strcmp(cfg.conv.dest, "G3LJL") == 0);
+ 		}
+ 	}
+@@ -268,7 +268,7 @@ static void test_conv_save(void)
+ 		      r.mode == RADIO_MODE_DMR && strcmp(r.name, "Kept") == 0);
+ 		CHECK(codeplug_tag_read(33, &rt) && rt.flags == (CODEPLUG_TAG_FALLBACK | CODEPLUG_TAG_TX | 0x40u) &&
+ 		      rt.fb_chan == 30 && rt.fb_check == 0x1234 && rt.len == CODEPLUG_TAG_HEAD_MAX + sizeof longer);
+-		CHECK(ysf_conv_load(33, &r, &back) && back.conv.dt == YSF_DT_VD_MODE2 && !back.conv.narrow &&
++		CHECK(ysf_conv_load(33, &r, &back) && back.conv.dt == YSF_DT_VD_MODE2 && back.conv.narrow &&
+ 		      back.conv.rx_dgid == 21 && back.conv.tx_dgid == 22 && strcmp(back.conv.dest, "XE1ARS") == 0);
+ 		CHECK(codeplug_tag_params(33, &r, raw, sizeof longer) == (int)sizeof longer &&
+ 		      memcmp(&raw[YSF_CP_CONV_LEN], "\xA1\xA2\xA3", 3) == 0);
+diff --git a/tests/host/ysfEngineTest.c b/tests/host/ysfEngineTest.c
+index e0a6b80..475dca4 100644
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -92,7 +92,7 @@ static void step(uint8_t i)
+ 	if (!p->qn) {
+ 		uint8_t idle[CHUNK_MAX / 4];
+ 
+-		memset(idle, 0xD4, sizeof(idle));	// the YSF idle dibit pattern
++		memset(idle, 0x77, sizeof(idle));	// alternating outer symbols
+ 		p->underruns++;
+ 		deliver(far, idle, p->chunk);
+ 		ev(p, AIR_EV_TX_UNDERRUN, NULL);
+diff --git a/tests/vectors/channel-modes.txt b/tests/vectors/channel-modes.txt
+index aa03171..e64ec28 100644
+--- a/tests/vectors/channel-modes.txt
++++ b/tests/vectors/channel-modes.txt
+@@ -139,6 +139,7 @@ ysfconv 067F8558453141525320202020 2 0 7F 5 XE1ARS
+ ysfconv 027F8547334C4A4C2020202020 2 0 7F 5 G3LJL
+ ysfconv 030A0043512020202020202020 3 0 A A CQ
+ ysfconv 00FF00414C4C20202020202020 0 0 0 0 ALL
++ysfconv 0E 2 1 0 0 ALL
+ ysfconv 02 2 0 0 0 ALL
+ ysfconv 05 1 0 0 0 ALL
+ ysfconv 07 3 0 0 0 ALL
+@@ -149,10 +150,10 @@ ysfconv 00000000FF2020202020202020 0 0 0 0 ALL
+ # ysfenc <data type> <narrow> <RX DG-ID> <TX DG-ID> <destination> <block>: encoding
+ ysfenc 0 0 0 0 ALL 000000414C4C20202020202020
+ ysfenc 1 0 0 0 ALL 010000414C4C20202020202020
+-ysfenc 2 1 7F 5 XE1ARS 027F8558453141525320202020
++ysfenc 2 1 7F 5 XE1ARS 0E7F8558453141525320202020
+ ysfenc 3 0 A A CQ 030A0043512020202020202020
+-ysfenc 3 1 A A CQ 030A0043512020202020202020
+-ysfenc 0 1 0 7F ALL 0000FF414C4C20202020202020
++ysfenc 3 1 A A CQ 0F0A0043512020202020202020
++ysfenc 0 1 0 7F ALL 0C00FF414C4C20202020202020
+ ysfenc 0 0 A 0 XE1 000A8058453120202020202020
+ #
+ # ysfident <record> <source> <downlink> <uplink>: decoding the radio-wide YSF identity record ("-" is empty)
