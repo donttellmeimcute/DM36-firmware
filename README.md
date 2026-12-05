@@ -8,6 +8,19 @@ Port experimental del firmware multimodo de **lyra XE1POC** para el **Baofeng DM
 - [Avisos de licencia y créditos de RadioFoundry](integration/dm36).
 - [Documentación original del DM-32UV](https://github.com/donttellmeimcute/DM32-nxdn-p25).
 
+## Tono D-STAR y pantalla
+
+En **Settings → Talk & listen → D-STAR TX tone**, **Normal** conserva el sonido anterior,
+**Low cut** reduce los graves y **Bright** ofrece una reducción mayor. La selección se guarda
+y se aplica en la siguiente pulsación de PTT. **Mic gain** sigue controlando el nivel.
+Para comparar con un Icom, empieza con **Low cut** y mantén el mismo nivel de micrófono;
+la mejora percibida debe comprobarse con el radio receptor.
+
+En **Settings → Display → Theme → Black/orange**, la pantalla usa fondo negro y texto y números
+naranjas. El tema también está disponible en la imagen DMR/FM. Los estados de alarma conservan
+sus indicadores de atención. Ambas opciones son voluntarias y conservan los valores anteriores
+al actualizar.
+
 ## Compilar
 
 ```sh

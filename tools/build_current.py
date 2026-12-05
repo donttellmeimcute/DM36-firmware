@@ -330,6 +330,11 @@ def prepare(tree, dstar=False, board='dm32'):
 		run('git', 'apply', '--binary', '-C2', DM36_PATCH, cwd=tree)
 		# Includes Spencer Fowler N4NQV's RadioFoundry 108d464b fix for fast simplex replies.
 		run('git', 'apply', '--binary', '-C1', ROOT / 'integration/dm36/receiver-controls.patch', cwd=tree)
+	# Shared appearance and microphone controls, after the board's wiring and calibration overlays.
+	run('git', 'apply', '--binary', PATCH_DIR / 'black-orange-theme.patch', cwd=tree)
+	if dstar:
+		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-tx-eq.patch', cwd=tree)
+	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
