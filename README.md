@@ -72,3 +72,7 @@ La imagen completa compila FM, DMR, P25, NXDN48/96, YSF, M17 y D-STAR. El puerto
 La imagen de banco se genera sin el códec AMBE. Se aceptan los códecs de **DM36.NRFB.01.015**, **DM36.NRFB.01.020** y **DM36.NRFB.01.026** desde un respaldo completo de la memoria de programa del equipo. Cada versión tiene su propio perfil y se comprueban los hashes del código y sus tablas antes de incorporarlos. La .015 conserva su identificación `dm36-015`; no necesita instalar primero el firmware de fábrica .020. Para la .026, las herramientas y el flasher reubican las referencias a tablas dentro de la memoria reservada y comprueban también el hash del código resultante.
 
 La compatibilidad de extracción y carga del códec .015 se ha comprobado con el respaldo proporcionado y con el validador de slots del firmware. Las pruebas de software cubren los tres perfiles; en esta revisión no se dispuso de los respaldos originales .020 y .026 para repetir la extracción con sus bytes reales. El encendido, audio y funcionamiento por RF de un DM-36 físico con estos perfiles aún requieren una prueba de banco. El primer arranque usa el perfil DM36 del cargador ROM y requiere respaldos verificados de ambas memorias.
+
+### P25 ADP (ARC4-40)
+
+En el CPS, crea una clave **P25 ADP (ARC4-40)** de diez dígitos hexadecimales, selecciónala en **Encryption** del canal P25 y escribe el codeplug. Usa el mismo ID y la misma clave en ambos equipos. Los canales convencionales transmiten y reciben. En sistemas troncalizados, la clave se usa para recibir voz de fase 1.
