@@ -43,6 +43,11 @@ jobs:
           make -C build/dm36 -j4 BOARD=dm36 CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
             BUILD=build/dm36-monitor CONFIG_DSTAR=y CONFIG_M17=y CONFIG_MDC1200=y \
             CONFIG_MONITOR_SCAN=y CONFIG_NET_HTTP=n CONFIG_SFR=n all stack-check
+      - name: Build with Bluetooth disabled
+        run: |
+          make -C build/dm36 -j4 BOARD=dm36 CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
+            BUILD=build/dm36-no-bluetooth CONFIG_BT_MODULE_TRANSPORT=n CONFIG_DSTAR=y CONFIG_M17=y \
+            CONFIG_MDC1200=y CONFIG_NET_HTTP=n CONFIG_SFR=n all stack-check
       - name: Build D-STAR with transmit EQ disabled
         run: |
           make -C build/dm36 -j4 BOARD=dm36 CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
@@ -58,7 +63,8 @@ jobs:
             radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar dstarTxEqTest uiSignalToolsTest
             keyassignTest uiFlowTest uiFlowTestDstar settingsTest gfxTest gfxTestZh dmrCallTest radioCoreTest radioCoreTestMonitor
             radioFeaturesTest radioFeaturesTestNoDual radioListenBandsTest radioListenBandsTestMonitor
-            t3AccessTest t3MsTest t3PduTest hrc7000DmrTest hrc7000DmrTestSplit"
+            t3AccessTest t3MsTest t3PduTest hrc7000DmrTest hrc7000DmrTestSplit
+            atmoduleTest moduleUartTest hostlinkBtTest uiFlowTestBt tftpTest cpsTest pppTest"
           make -j4 check-run $tests
           for t in $tests; do
             ./"$t"
@@ -85,6 +91,7 @@ jobs:
             LICENSE
             LICENSES/
             docs/dm36.md
+            docs/dm36-bluetooth.md
           if-no-files-found: error
 
   release:
@@ -127,6 +134,8 @@ jobs:
           Corrige el inicio de transmisión DMR Tier III: usa el slot y el ID asignados al sistema, conserva la sincronización con la estación y evita la activación de repetidor convencional después de una concesión. Incluye pruebas de regresión de acceso, asignación de canal y sincronización del módem.
 
           El escáner VFO recorre las bandas de recepción habilitadas, permite límites entre bandas y salta los huecos. Con RX past bands activo puede barrer de 16 a 1120 MHz como recepción experimental; conserva las rutas AM y FM de radiodifusión al cruzarlas. La transmisión mantiene sus bandas anteriores. Monitor Scan sigue siendo una opción de compilación separada.
+
+          Añade transporte Bluetooth para datos y CPS: Settings → Connections → Host port → Bluetooth. El arranque conserva Cable como opción de recuperación; el menú muestra el estado real del módulo. Usa el servicio BLE FFE1, notificaciones FFE2 y escritura FFE3. La instalación de firmware sigue usando cable. El audio de auriculares y el PTT Bluetooth aún requieren completar y comprobar la ruta de hardware; esta versión no los anuncia como funcionales.
 
           Pendientes las pruebas de encendido, audio y RF en un radio físico. Conserva respaldos de las memorias de programa y datos. [Flasher web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/) · [Notas de la placa](https://github.com/donttellmeimcute/DM36-firmware/blob/main/docs/dm36.md).
           NOTES

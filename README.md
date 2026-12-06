@@ -5,6 +5,7 @@ Port experimental del firmware multimodo de **lyra XE1POC** para el **Baofeng DM
 - [Flasher web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/). Selecciona **Instalar → Baofeng DM-36 · Experimental**. El flasher identifica el radio y guarda las dos memorias antes de escribir.
 - [Binario de banco y manifiesto](https://github.com/donttellmeimcute/dm32-web-cps-flasher/tree/main/firmware/dm36). GitHub Actions también conserva los paquetes de cada compilación exitosa.
 - [Notas de compilación, revisión de placa y pruebas](docs/dm36.md).
+- [Bluetooth para datos y CPS; estado de audio y PTT](docs/dm36-bluetooth.md).
 - [Avisos de licencia y créditos de RadioFoundry](integration/dm36).
 - [Documentación original del DM-32UV](https://github.com/donttellmeimcute/DM32-nxdn-p25).
 
@@ -20,6 +21,18 @@ En **Settings → Display → Theme → Black/orange**, la pantalla usa fondo ne
 naranjas. El tema también está disponible en la imagen DMR/FM. Los estados de alarma conservan
 sus indicadores de atención. Ambas opciones son voluntarias y conservan los valores anteriores
 al actualizar.
+
+## Bluetooth
+
+**Settings → Connections → Host port → Bluetooth** activa el enlace de datos del módulo ET25SE.
+El editor web ofrece **DM36 Bluetooth (experimental)** para leer y escribir el codeplug en navegadores compatibles con
+Web Bluetooth. El estado del módulo aparece en Connections. Para regresar al cable, selecciona **Cable**;
+el radio también arranca siempre con Cable. La instalación de firmware usa el cable.
+
+El controlador está basado en la implementación MIT de Joshua Fuller y RadioFoundry, con sus licencias y créditos
+conservados. Esta revisión incluye pruebas de software; la comprobación en tu unidad sigue pendiente.
+El audio del auricular, su micrófono y el PTT Bluetooth necesitan completar la integración de hardware y no están
+habilitados en esta versión. Consulta [los detalles y las pruebas pendientes](docs/dm36-bluetooth.md).
 
 ## Compilar
 

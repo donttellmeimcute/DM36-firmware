@@ -348,6 +348,9 @@ def prepare(tree, dstar=False, board='dm32'):
 	run('git', 'apply', '--binary', PATCH_DIR / 'scanner-all-rx-bands.patch', cwd=tree)
 	if board == 'dm36':
 		run('git', 'apply', '--binary', ROOT / 'integration/dm36/monitor-scan-pll.patch', cwd=tree)
+	if board == 'dm36':
+		# UART3 Bluetooth data transport; explicit runtime selection, cable at every boot.
+		run('git', 'apply', '--binary', ROOT / 'integration/dm36/bluetooth-data.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 

@@ -1,0 +1,4220 @@
+diff --git a/Makefile b/Makefile
+index f8dc713..3708388 100644
+--- a/Makefile
++++ b/Makefile
+@@ -75,6 +75,9 @@ BUILD := build/$(BOARD)$(if $(VARIANT),-$(VARIANT))$(OPTION_SUFFIX)
+ TARGET := $(BUILD)/rfoundry_$(BOARD)$(OPTION_SUFFIX)
+ 
+ CORE_DIRS := core/app core/radio core/ui core/input core/codeplug core/settings core/storage
++ifeq ($(CONFIG_BT_MODULE_TRANSPORT),y)
++BOARD_DIRS += drivers/bt/atmodule
++endif
+ ifeq ($(CONFIG_DMR),y)
+ CORE_DIRS += core/dmr/call core/dmr/ambe core/dmr/fec
+ endif
+diff --git a/boards/dm32/board_fields.h b/boards/dm32/board_fields.h
+index c840930..1ca26d3 100644
+--- a/boards/dm32/board_fields.h
++++ b/boards/dm32/board_fields.h
+@@ -1,6 +1,9 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ 	.caps = CAP_KEYPAD | CAP_ENCODER | (CONFIG_GPS ? CAP_GPS : 0) | (CONFIG_DMR ? CAP_DMR | CAP_BEEP_NOT_ON_AIR : 0) |
++#ifdef BOARD_HAS_BT_MODULE
++		CAP_BT_DATA |
++#endif
+ 		(CONFIG_AM_RX ? CAP_AM_RX : 0) | (CONFIG_BCAST_FM ? CAP_BCAST_FM : 0),
+ 	.bands = bands,
+ 	.band_count = sizeof(bands) / sizeof(bands[0]),
+diff --git a/boards/dm36/board.c b/boards/dm36/board.c
+index ecc52c7..e6f6a77 100644
+--- a/boards/dm36/board.c
++++ b/boards/dm36/board.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Shared display and init match section 7; bezel insets remain unverified.
+ #include "board.h"
+ #include "config.h"
+@@ -7,6 +8,12 @@
+ #error "This board has no GPS module"
+ #endif
+ #include "dm32.h"
++#if CONFIG_BT_MODULE_TRANSPORT
++#include "bt/atmodule/atmodule.h"
++#include "uart_module.h"
++#include "pins.h"
++#define BOARD_HAS_BT_MODULE 1
++#endif
+ #include "platform.h"
+ #include "hrc_afsk.h"
+ #include "hrc_bcast.h"
+@@ -28,6 +35,43 @@ static const uint8_t home_keys[] = { KEY_1, KEY_2, KEY_3, KEY_4 };
+ static const char *const home_key_names[] = { "1", "2", "3", "4" };
+ #define BOARD_REPLAY_SECTION
+ #include "../dm32/board_replay.h"
++#if CONFIG_BT_MODULE_TRANSPORT
++static void bt_enable(bool on)
++{
++	if (on) {
++		hrc_module_uart_listen(true);
++		hrc_pin_out(PIN_BT_ENABLE, true);
++	} else {
++		hrc_pin_out(PIN_BT_ENABLE, false);
++		hrc_module_uart_listen(false);
++	}
++}
++
++static bool bt_start(void)
++{
++	// Both selectors matter: PTA13 RXD and PTA14 TXD have separate two-bit fields.
++	IO_DIPLEX0 &= ~(0xFu << 13);
++	hrc_module_uart_configure(BT_UART_BASE, IRQ_UART3, BT_UART_BAUD);
++	return hrc_module_uart_stream.start();
++}
++
++static bool bt_connected(void) { return hrc_module_uart_stream.connected(); }
++static size_t bt_read(uint8_t *b, size_t n) { return hrc_module_uart_stream.read(b, n); }
++static size_t bt_write(const uint8_t *b, size_t n) { return hrc_module_uart_stream.write(b, n); }
++static bool bt_wait(uint32_t ms) { return hrc_module_uart_stream.wait_rx(ms); }
++static const hal_stream_t bt_uart = {
++	.start = bt_start, .connected = bt_connected, .read = bt_read, .write = bt_write, .wait_rx = bt_wait,
++};
++static const atmodule_profile_t bt_profile = {
++	.version = NULL, .data_profile = NULL, .tx_limit = 20,
++	.ready_ms = 5000, .command_ms = 2000, .rx_ms = 500,
++};
++static const bt_module_t bt_module = {
++	.uart = &bt_uart, .enable = bt_enable, .flush = hrc_module_uart_flush,
++	.errors = hrc_module_uart_errors, .profile = &bt_profile,
++	.startup_ms = 350, .off_ms = 350,
++};
++#endif
+ const hal_flash_map_t board_flash_map = {
+ 	.settings_addr = 0x711000u,
+ 	.settings_size = 0x008000u,	// 8 sectors
+@@ -45,5 +89,8 @@ const hal_flash_map_t board_flash_map = {
+ 
+ const board_t board = {
+ 	.name = "Baofeng DM-36",
++#if CONFIG_BT_MODULE_TRANSPORT
++	.bt_module = &bt_module,
++#endif
+ #include "../dm32/board_fields.h"
+ };
+diff --git a/boards/dm36/config.mk b/boards/dm36/config.mk
+index 8e6ecd4..1192f25 100644
+--- a/boards/dm36/config.mk
++++ b/boards/dm36/config.mk
+@@ -17,5 +17,6 @@ BOARD_NOT_WRITTEN += VOX # the board has no microphone level hook
+ BOARD_NOT_WRITTEN += AUDIO_PROBE # the board has no audio tap hook
+ 
+ CONFIG_RX_EXT_ON ?= y
++CONFIG_BT_MODULE_TRANSPORT ?= $(CONFIG_HOSTLINK)
+ 
+ include boards/dm32/config.mk
+diff --git a/boards/dm36/pins.h b/boards/dm36/pins.h
+index 142afef..03a9418 100644
+--- a/boards/dm36/pins.h
++++ b/boards/dm36/pins.h
+@@ -57,6 +57,8 @@
+ #define PIN_BCAST_EN             0x1Du
+ #define BCAST_EN_ON_LEVEL        false
+ #define PIN_BT_ENABLE           0x30 // high enabled; held low at boot
++#define BT_UART_BASE            0x14090000u
++#define BT_UART_BAUD            115200u
+ 
+ // Board hooks keep the shared implementation independent of radio identity.
+ #define BOARD_IO_HEADER "io_init.h"
+diff --git a/config/features.mk b/config/features.mk
+index 6124edf..86905b3 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -127,6 +127,8 @@ CONFIG_USB ?= y
+ # the host link (core/hostlink): MMDVM hotspot, CPS and debug link over the board's host port (USB CDC, or the
+ # programming cable's UART on radios without USB)
+ CONFIG_HOSTLINK ?= $(CONFIG_USB)
++# Optional UART Bluetooth module. A board supplies the wiring; the owner selects the host port explicitly.
++CONFIG_BT_MODULE_TRANSPORT ?= n
+ # USB network adapter personality (CDC-NCM, switched with the serial one at run time; needs USB)
+ CONFIG_USB_NETWORK ?= $(if $(and $(filter y,$(CONFIG_USB)),$(filter y,$(CONFIG_HOSTLINK))),y,n)
+ CONFIG_USB_SERIAL_REQUEST ?= $(CONFIG_USB_NETWORK)
+@@ -379,7 +381,7 @@ FEATURES := USB_SERIAL_REQUEST FM SUBTONE TONE_SCAN DMR DMR_CRC_DIAG DMR_PRIVACY
+ # The panel's width in pixels: the display class the board's board.toml names (hardware.gallery = "160x128", the width
+ # first). Empty when it names none, which counts as a narrow panel
+ PANEL_W := $(shell sed -n 's/^gallery = "\([0-9][0-9]*\)x.*/\1/p' boards/$(BOARD)/board.toml 2>/dev/null)
+-FEATURES += SIG_TONES TALKAROUND
++FEATURES += SIG_TONES TALKAROUND BT_MODULE_TRANSPORT
+ # M17 receive through the high-fidelity Codec 2 decoder (core/codec2/codec2_hifi_3200_dec.c, docs/spec/m17.md 6): the
+ # reference decoder's steps in integers, close to its output, instead of the smaller and faster fixed-point spectral
+ # synthesis of core/codec2/codec2_fixed_3200.c. About 18 KB more flash and 11 KB more of the codec's arena (lookup
+@@ -505,6 +507,11 @@ ifneq ($(call feature_on,DEBUGLINK),)
+     $(error CONFIG_DEBUGLINK=y needs CONFIG_HOSTLINK=y)
+   endif
+ endif
++ifneq ($(call feature_on,BT_MODULE_TRANSPORT),)
++  ifeq ($(call feature_on,HOSTLINK),)
++    $(error CONFIG_BT_MODULE_TRANSPORT=y needs CONFIG_HOSTLINK=y)
++  endif
++endif
+ ifneq ($(call feature_on,SATELLITE_TLE),)
+   ifeq ($(call feature_on,DEBUGLINK),)
+     $(error CONFIG_SATELLITE_TLE=y needs CONFIG_DEBUGLINK=y)
+diff --git a/core/aprs/aprs_host.c b/core/aprs/aprs_host.c
+index 615eb8d..a86e605 100644
+--- a/core/aprs/aprs_host.c
++++ b/core/aprs/aprs_host.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // APRS on the host port (aprs_host.h)
+ #include <string.h>
+ #include "config.h"
+@@ -100,11 +101,23 @@ void aprs_host_feed(const uint8_t *buf, size_t len, uint32_t now_ms)
+ }
+ 
+ #if CONFIG_HOSTLINK
++static void host_reset(void)
++{
++	nmea_on = false;
++	nmea_len = 0;
++#if CONFIG_APRS_AFSK
++	kiss_dec_init(&kiss);
++#endif
++	uint8_t discard[64];
++	for (unsigned i = 0; i < 64 && aprs_host_output(discard, sizeof(discard)) != 0; i++) {}
++}
++
+ static const hostlink_tnc_t tnc = {
+ 	.claims = aprs_host_claims,
+ 	.feed = aprs_host_feed,
+ 	.in_frame = aprs_host_in_frame,
+ 	.output = aprs_host_output,
++	.reset = host_reset,
+ };
+ 
+ void aprs_host_start(void)
+diff --git a/core/config.h b/core/config.h
+index 4d358c5..5cb5b3d 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -7,6 +7,10 @@
+ #ifndef RFOUNDRY_CONFIG_H
+ #define RFOUNDRY_CONFIG_H
+ 
++#ifndef CONFIG_BT_MODULE_TRANSPORT
++#define CONFIG_BT_MODULE_TRANSPORT 0
++#endif
++
+ #ifndef CONFIG_FM
+ #define CONFIG_FM			1
+ #endif
+@@ -647,4 +651,8 @@
+ #error "at least one of CONFIG_FM and CONFIG_DMR"
+ #endif
+ 
++#if CONFIG_BT_MODULE_TRANSPORT && !CONFIG_HOSTLINK
++#error "CONFIG_BT_MODULE_TRANSPORT needs CONFIG_HOSTLINK"
++#endif
++
+ #endif
+diff --git a/core/cps/cps_fast.c b/core/cps/cps_fast.c
+index f14dd7c..b80aec8 100644
+--- a/core/cps/cps_fast.c
++++ b/core/cps/cps_fast.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The fast codeplug protocol engine (cps_fast.h, docs/spec/cps-fast.md).
+ //
+ // Addresses on the wire are image offsets: 0 is the open-firmware EEPROM image (hal_flash_map_t.openfw_eeprom), the
+@@ -687,6 +688,14 @@ size_t cps_fast_cmd(const uint8_t *req, uint16_t len, uint8_t *out, size_t cap,
+ 	}
+ }
+ 
++void cps_fast_disconnect(void)
++{
++	// A durable commit must finish; it produces no unsolicited reply.
++	if (s.state != CPSF_ST_COMMITTING) {
++		end_session(CPSF_ST_IDLE);
++	}
++}
++
+ void cps_fast_tick(uint32_t now_ms)
+ {
+ 	if (in_session() && now_ms - s.last_ms > CPSF_SESSION_MS) {
+diff --git a/core/cps/cps_fast.h b/core/cps/cps_fast.h
+index 5b3c079..baad0d3 100644
+--- a/core/cps/cps_fast.h
++++ b/core/cps/cps_fast.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The fast codeplug protocol (docs/spec/cps-fast.md): the debug link's CODEPLUG command reads and writes the
+ // open-firmware codeplug image (the same bytes the open-firmware CPS shows, open-firmware-cps.md 7) in 4 KB blocks.
+ // Blank blocks are reported, not sent; the host compares CRC-32s so only changed blocks move; blocks travel LZ4
+@@ -89,4 +90,7 @@ void cps_fast_tick(uint32_t now_ms);
+ bool cps_fast_staging_busy(void);
+ void cps_fast_get_stats(cps_fast_stats_t *s);
+ 
++// The selected host went away; discard its pending session.
++void cps_fast_disconnect(void);
++
+ #endif
+diff --git a/core/cps/cps_openfw.c b/core/cps/cps_openfw.c
+index a279755..c820d7e 100644
+--- a/core/cps/cps_openfw.c
++++ b/core/cps/cps_openfw.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT Copyright (c) 2026 The RadioFoundry Authors The open-firmware CPS protocol engine
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // (cps_openfw.h). Requests are assembled from the byte stream: the host link sees no USB packet boundaries, so a
+ // request ends when its header says it is complete (R, W/X, most C commands), or after CPS_GAP_MS of quiet for the rest
+ // (C 2 text without a NUL, D, unknown bytes). A request still short of its header's length waits CPS_STALL_MS, so a
+@@ -28,6 +29,9 @@ static const cps_io_t *io;
+ static uint8_t req[CPS_REQUEST_MAX];
+ static size_t req_len;
+ static bool overflow;
++static uint16_t read_limit;		// 0: normal streamed replies; a bounded transport sets its payload cap
++static uint16_t request_gap_ms = CPS_GAP_MS;
++static uint16_t request_stall_ms = CPS_STALL_MS;
+ static uint32_t last_rx_ms;
+ static cps_stats_t stats;
+ 
+@@ -308,6 +312,10 @@ static void cmd_read(void)
+ 	uint16_t len = be16(&req[6]);
+ 	const hal_flash_map_t *m = map();
+ 
++	if (read_limit != 0 && len > read_limit) {
++		refuse();	// before any header: the reply must fit the selected transport's queue
++		return;
++	}
+ 	if (len > CPS_REPLY_MAX) {
+ 		len = CPS_REPLY_MAX;
+ 	}
+@@ -652,9 +660,31 @@ static void process(bool gap, bool stall)
+ 	}
+ }
+ 
++void cps_disconnect(void)
++{
++	end_session();
++	req_len = 0;
++	overflow = false;
++	reboot_req = -1;
++	programming = false;
++}
++
++void cps_set_read_limit(uint16_t max)
++{
++	read_limit = max > CPS_REPLY_MAX ? CPS_REPLY_MAX : max;
++}
++
++void cps_set_request_timing(uint16_t gap_ms, uint16_t stall_ms)
++{
++	request_gap_ms = gap_ms != 0 ? gap_ms : CPS_GAP_MS;
++	request_stall_ms = stall_ms != 0 ? stall_ms : CPS_STALL_MS;
++}
++
+ void cps_init(const cps_io_t *p)
+ {
+ 	io = p;
++	read_limit = 0;
++	cps_set_request_timing(0, 0);
+ 	req_len = 0;
+ 	overflow = false;
+ 	drop_sector();
+@@ -680,8 +710,8 @@ static void reboot_now(void)
+ 
+ void cps_feed(const uint8_t *buf, size_t len, uint32_t now_ms)
+ {
+-	bool gap = (now_ms - last_rx_ms) >= CPS_GAP_MS;
+-	bool stall = (now_ms - last_rx_ms) >= CPS_STALL_MS;
++	bool gap = (now_ms - last_rx_ms) >= request_gap_ms;
++	bool stall = (now_ms - last_rx_ms) >= request_stall_ms;
+ 
+ 	// After a quiet gap, what waited is a whole request (or an overlong one, answered '-')
+ 	if (gap && overflow) {
+diff --git a/core/cps/cps_openfw.h b/core/cps/cps_openfw.h
+index 954707e..393aace 100644
+--- a/core/cps/cps_openfw.h
++++ b/core/cps/cps_openfw.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT Copyright (c) 2026 The RadioFoundry Authors The open-firmware CPS protocol shim
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // (docs/spec/open-firmware-cps.md, our behavior in docs/spec/cps-protocol.md 2): lets qdmr's open-firmware drivers and
+ // the open-firmware CPS read and write the codeplug over the host port. The radio presents the open-firmware image
+ // directly (it is our storage today); writes go through the sector journal (core/storage), and the radio's own areas
+@@ -39,6 +40,10 @@ typedef struct {
+ } cps_stats_t;
+ 
+ void cps_init(const cps_io_t *io);
++// Optional transport payload cap; 0 preserves the cable's CPS_REPLY_MAX behavior. Oversized reads are refused.
++void cps_set_read_limit(uint16_t max);
++// Transport pacing: quiet gap for unlengthened requests and incomplete-frame timeout. Zero restores each default.
++void cps_set_request_timing(uint16_t gap_ms, uint16_t stall_ms);
+ // Bytes from the host, or len 0 as a tick (the host link calls it every few ms in a CPS session: gap-terminated
+ // requests complete, the session times out)
+ void cps_feed(const uint8_t *buf, size_t len, uint32_t now_ms);
+@@ -56,4 +61,7 @@ void cps_openfw_start(void);
+ void cps_openfw_vfo_overlay(uint32_t addr, uint8_t *buf, uint32_t len);
+ void cps_openfw_vfo_written(uint32_t addr, const uint8_t *data, uint32_t now_ms);
+ 
++// The selected host went away; discard its pending session.
++void cps_disconnect(void);
++
+ #endif
+diff --git a/core/cps/cps_port.c b/core/cps/cps_port.c
+index b497926..e5e6ecb 100644
+--- a/core/cps/cps_port.c
++++ b/core/cps/cps_port.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT Copyright (c) 2026 The RadioFoundry Authors The open-firmware CPS engine on the host
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // link (cps_openfw.h): replies through hostlink_write, ticks from the host link task while a CPS session lasts, reboot
+ // through board.system
+ #include "cps/cps_openfw.h"
+@@ -14,19 +15,36 @@ static void port_write(const uint8_t *buf, size_t len)
+ 	hostlink_write(buf, len);
+ }
+ 
++static void reboot_normal(void)
++{
++	if (board.system != NULL && board.system->reboot != NULL)
++		board.system->reboot(HAL_REBOOT_NORMAL);
++}
++
+ static void port_reboot(bool save)
+ {
+ 	dlog("cps: %s", save ? "save and reboot" : "reboot");
+-	hal_delay_ms(REBOOT_DELAY_MS);
+-	if (board.system != NULL && board.system->reboot != NULL) {
+-		board.system->reboot(HAL_REBOOT_NORMAL);
++#if CONFIG_BT_MODULE_TRANSPORT
++	if (hostlink_port() != board.host_port) {
++		hostlink_request_reboot(reboot_normal);	// the adapter needs host-task passes to deliver the reply
++		return;
+ 	}
++#endif
++	hal_delay_ms(REBOOT_DELAY_MS);
++	reboot_normal();
+ }
+ 
+ static const cps_io_t io = { .write = port_write, .reboot = port_reboot };
+ 
+ static void handler(const uint8_t *buf, size_t len, uint32_t now_ms)
+ {
++#if CONFIG_BT_MODULE_TRANSPORT
++	// The module adapter has a bounded queue and is serviced between host requests.
++	bool wireless = hostlink_port() != board.host_port;
++	cps_set_read_limit(wireless ? 512 : 0);
++	// GATT packets may arrive farther apart than the cable's incomplete-frame timeout.
++	cps_set_request_timing(wireless ? 200 : 0, wireless ? 2000 : 0);
++#endif
+ 	cps_feed(buf, len, now_ms);
+ }
+ 
+diff --git a/core/debuglink/debuglink.c b/core/debuglink/debuglink.c
+index 05e5fd7..d18ecc0 100644
+--- a/core/debuglink/debuglink.c
++++ b/core/debuglink/debuglink.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The debug link's commands (docs/spec/debuglink.md). Everything runs in the host link task, between the bytes of the
+ // other protocols: each command is short (a reply of at most DL_REPLY_MAX bytes, no waiting on other tasks; radio
+ // requests are queued, injected keys are timed by the input task).
+@@ -916,7 +917,13 @@ static size_t side_feed(const uint8_t *buf, size_t len, uint32_t now_ms)
+ {
+ 	size_t took = dl_parser_feed(&parser, buf, len, now_ms, handle, write_out, reply);
+ 	if (reboot_pending) {
+-		reboot_now();
++#if CONFIG_BT_MODULE_TRANSPORT
++		if (hostlink_port() != board.host_port) {
++			reboot_pending = false;
++			hostlink_request_reboot(reboot_now);
++		} else
++#endif
++			reboot_now();
+ 	}
+ 	stub_entry_service();		// enters the RAM monitor after a verified STUB ENTER (noreturn); else a no-op
+ 	debuglink_crash_service();	// a crash test asked for (noreturn); else a no-op
+@@ -931,10 +938,17 @@ static bool side_in_frame(uint32_t now_ms)
+ 	return dl_parser_in_frame(&parser, now_ms);
+ }
+ 
++static void side_reset(void)
++{
++	dl_parser_init(&parser);
++	reboot_pending = false;
++}
++
+ static const hostlink_side_t side = {
+ 	.start = DL_SOF1,
+ 	.feed = side_feed,
+ 	.in_frame = side_in_frame,
++	.reset = side_reset,
+ };
+ 
+ void debuglink_start(void)
+diff --git a/core/dmr/ipGateway.c b/core/dmr/ipGateway.c
+index 03babe8..fec617e 100644
+--- a/core/dmr/ipGateway.c
++++ b/core/dmr/ipGateway.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ /*
+  * Minimal IPv4 gateway between a USB network link and DMR packet data
+  *
+@@ -112,6 +113,11 @@ static uint32_t pseudoHeaderSum(uint32_t src, uint32_t dst, int udpLength)
+ 	return (src >> 16) + (src & 0xFFFF) + (dst >> 16) + (dst & 0xFFFF) + IP_PROTO_UDP + udpLength;
+ }
+ 
++void ipGatewayDisconnect(void)
++{
++	serialPeerPort = 0;
++}
++
+ void ipGatewayInit(const uint8_t gatewayMac[6], const uint8_t defaultHostMac[6])
+ {
+ 	memcpy(gwMac, gatewayMac, 6);
+diff --git a/core/dmr/ipGateway.h b/core/dmr/ipGateway.h
+index 33f5652..32667ca 100644
+--- a/core/dmr/ipGateway.h
++++ b/core/dmr/ipGateway.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ /*
+  * Minimal IPv4 gateway between a USB network link and DMR packet data
+  */
+@@ -234,4 +235,7 @@ bool ipGatewayIPToAir(bool group, uint32_t dst, uint32_t srcIp, uint32_t dstIp,
+ // The payload of a datagram from the host to IPGW_RAW_PORT, to go over the air as the user data of a packet
+ bool ipGatewayRawToAir(bool group, uint32_t dst, const uint8_t *data, int length);
+ 
++// The selected host went away; discard its pending session.
++void ipGatewayDisconnect(void);
++
+ #endif
+diff --git a/core/hostlink/hostlink.c b/core/hostlink/hostlink.c
+index a2e6795..263569f 100644
+--- a/core/hostlink/hostlink.c
++++ b/core/hostlink/hostlink.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 Henri Lavikainen OH6HL (changes)
+ // The host link task (see hostlink.h)
+ #include "config.h"
+@@ -46,6 +47,15 @@
+ #endif
+ #include "debuglink/dlog.h"
+ #include "settings/settings.h"
++#if CONFIG_BT_MODULE_TRANSPORT
++#include "bt/atmodule/atmodule.h"
++#if CONFIG_CPS_OPENFW
++#include "cps/cps_openfw.h"
++#endif
++#if CONFIG_DMR_IP_GATEWAY
++#include "dmr/dmrAirQueue.h"
++#endif
++#endif
+ #if CONFIG_WATCHDOG
+ #include "app/watchdog.h"
+ #endif
+@@ -70,6 +80,76 @@
+ #define RFOUNDRY_GIT "unknown"
+ #endif
+ 
++#if CONFIG_BT_MODULE_TRANSPORT
++static const hal_stream_t *volatile selected_port;
++static volatile int8_t port_switch = -1;
++static bool session_ended;
++static void (*reboot_pending)(void);
++static uint32_t reboot_requested_ms;
++#define REBOOT_DRAIN_MS 3000u
++static uint8_t bt_mmdvm_header;
++static uint16_t bt_mmdvm_left;
++
++const hal_stream_t *hostlink_port(void)
++{
++	return selected_port != NULL ? selected_port : board.host_port;
++}
++
++bool hostlink_bluetooth_selected(void)
++{
++	int8_t pending = port_switch;
++	return pending >= 0 ? pending != 0 : selected_port == &atmodule_stream;
++}
++
++hostlink_bt_state_t hostlink_bluetooth_state(void)
++{
++	switch (atmodule_stream_state()) {
++	case ATMODULE_STARTING: return HOSTLINK_BT_STARTING;
++	case ATMODULE_IDENTIFYING: return HOSTLINK_BT_IDENTIFYING;
++	case ATMODULE_IDLE: return HOSTLINK_BT_READY;
++	case ATMODULE_CONNECTED: return HOSTLINK_BT_CONNECTED;
++	case ATMODULE_FAULT: return HOSTLINK_BT_FAULT;
++	default: return HOSTLINK_BT_OFF;
++	}
++}
++
++bool hostlink_request_port(bool bluetooth)
++{
++	if (bluetooth && board.bt_module == NULL) {
++		return false;
++	}
++	port_switch = bluetooth ? 1 : 0;
++	return true;
++}
++
++void hostlink_request_reboot(void (*reboot)(void))
++{
++	reboot_pending = reboot;
++	reboot_requested_ms = hal_millis();
++}
++
++static void port_reboot_now(uint32_t now)
++{
++	// A later producer in this task pass may have faulted the stream, or the UI may have selected another port.
++	if (session_ended || port_switch >= 0) {
++		reboot_pending = NULL;
++		return;
++	}
++	if (!reboot_pending || (!atmodule_stream_drained() && now - reboot_requested_ms < REBOOT_DRAIN_MS))
++		return;
++	void (*reboot)(void) = reboot_pending;
++	reboot_pending = NULL;
++	reboot();
++}
++
++static void end_session(void)
++{
++	session_ended = true;
++}
++#else
++#define hostlink_port() (board.host_port)
++#endif
++
+ static volatile hostlink_mode_t mode = HOSTLINK_IDLE;
+ static volatile hostlink_leave_t last_leave = HOSTLINK_STAY;
+ static volatile bool hotspot_allowed = true;
+@@ -81,7 +161,7 @@ static bool ppp_on;				// the port carries PPP: its bytes go to core/net/ppp.c,
+ 						// protocols run over UDP (the network personality, as on the adapter)
+ #endif
+ static hostlink_cps_fn cps_handler;
+-static bool (*cps_mid_request)(void);
++static bool (*cps_has_partial)(void);
+ static const hostlink_side_t *side;
+ static const hostlink_tnc_t *tnc;
+ static uint32_t last_byte_ms;
+@@ -159,7 +239,7 @@ void hostlink_request_ppp(bool on)
+ void hostlink_set_cps_handler(hostlink_cps_fn fn, bool (*mid_request)(void))
+ {
+ 	cps_handler = fn;
+-	cps_mid_request = mid_request;
++	cps_has_partial = mid_request;
+ }
+ 
+ void hostlink_set_side_protocol(const hostlink_side_t *p)
+@@ -179,10 +259,8 @@ size_t hostlink_write(const uint8_t *buf, size_t len)
+ 		return hostlink_net_write(buf, len);	// UDP serial: to whoever last sent to the radio's serial port
+ 	}
+ #endif
+-	if (board.host_port == NULL) {
+-		return 0;
+-	}
+-	return board.host_port->write(buf, len);
++	const hal_stream_t *port = hostlink_port();
++	return port != NULL ? port->write(buf, len) : 0;
+ }
+ 
+ #if CONFIG_HOTSPOT
+@@ -299,10 +377,11 @@ static size_t side_take(const uint8_t *buf, size_t len, uint32_t now, bool new_r
+ static size_t dispatch_main(const uint8_t *buf, size_t len, uint32_t now, bool new_request)
+ {
+ #if CONFIG_HOTSPOT
+-	if ((mode != HOSTLINK_HOTSPOT) && new_request && (buf[0] == MMDVM_FRAME_START) && hotspot_allowed) {
++	if ((mode != HOSTLINK_HOTSPOT) && new_request && (buf[0] == MMDVM_FRAME_START) && hotspot_allowed &&
++	    hostlink_port() == board.host_port) {
+ 		mode = HOSTLINK_HOTSPOT;
+ 		mmdvm_framer_reset(&framer);
+-		hostlink_session_start(&session, (board.host_port != NULL) && board.host_port->connected());
++		hostlink_session_start(&session, hostlink_port() != NULL && hostlink_port()->connected());
+ 		entered_ms = now;
+ 		mmdvm_trial_begin();
+ 		dlog("hostlink: 0xE0: hotspot trial");
+@@ -326,17 +405,57 @@ static size_t dispatch_main(const uint8_t *buf, size_t len, uint32_t now, bool n
+ 	return len;
+ }
+ 
++#if CONFIG_BT_MODULE_TRANSPORT
++// Skip a complete unsupported MMDVM frame, including fragmented headers and binary payload.
++// Its burst deadlines need the cable; payload bytes must never become CPS or debug requests.
++static size_t discard_bt_mmdvm(const uint8_t *buf, size_t len)
++{
++	size_t n = 0;
++	if (bt_mmdvm_header == 0 && bt_mmdvm_left == 0) {
++		n++;	// 0xE0
++		bt_mmdvm_header = 1;
++	}
++	while (n < len && (bt_mmdvm_header != 0 || bt_mmdvm_left != 0)) {
++		uint8_t b = buf[n++];
++		if (bt_mmdvm_header == 1) {
++			bt_mmdvm_header = b == 0 ? 2 : 0;
++			bt_mmdvm_left = b >= 3 ? (uint16_t)(b - 2u) : 0;
++		} else if (bt_mmdvm_header == 2) {
++			bt_mmdvm_header = 0;
++			bt_mmdvm_left = (uint16_t)b + 252u;	// long total length is b + 255
++		} else {
++			bt_mmdvm_left--;
++		}
++	}
++	return n;
++}
++#endif
++
+ static void dispatch(const uint8_t *buf, size_t len, uint32_t now)
+ {
+ 	// A side frame's end is a request boundary too, also when the next request comes in a later chunk without the
+ 	// gap (a debug link client sends its next request as soon as the reply is in)
+ 	// A CPS request the engine holds part of continues after a gap: a UART delivers it in pieces, and a debug link or
+ 	// MMDVM start byte in its rest is data (a cable on a UART host port)
+-	bool cps_mid = (mode == HOSTLINK_CPS) && (cps_mid_request != NULL) && cps_mid_request();
++	bool cps_mid = (mode == HOSTLINK_CPS) && (cps_has_partial != NULL) && cps_has_partial();
+ 	bool new_request = side_ended || (((now - last_byte_ms) >= CPS_GAP_MS) && !cps_mid);
+ 
+ 	last_byte_ms = now;
+ 	while (len > 0) {
++#if CONFIG_BT_MODULE_TRANSPORT
++		bool protocol_partial = ((side != NULL) && side->in_frame(now)) ||
++			((mode == HOSTLINK_TNC) && tnc != NULL && tnc->in_frame()) ||
++			((mode == HOSTLINK_CPS) && cps_has_partial != NULL && cps_has_partial());
++		if (hostlink_port() == &atmodule_stream && (bt_mmdvm_header != 0 || bt_mmdvm_left != 0 ||
++		    (new_request && !protocol_partial && buf[0] == 0xE0u))) {
++			size_t n = discard_bt_mmdvm(buf, len);
++			side_ended = bt_mmdvm_header == 0 && bt_mmdvm_left == 0;
++			new_request = side_ended;
++			buf += n;
++			len -= n;
++			continue;
++		}
++#endif
+ 		size_t n = side_take(buf, len, now, new_request);
+ 
+ 		if (n > 0) {
+@@ -351,6 +470,11 @@ static void dispatch(const uint8_t *buf, size_t len, uint32_t now)
+ 				break;
+ 			}
+ 		}
++#if CONFIG_BT_MODULE_TRANSPORT
++		if (session_ended || port_switch >= 0) {
++			return;
++		}
++#endif
+ 		buf += n;
+ 		len -= n;
+ 	}
+@@ -372,7 +496,7 @@ bool ppp_foreign_start(uint8_t b)
+ 
+ 	return ((side != NULL) && (b == side->start)) ||
+ #if CONFIG_HOTSPOT
+-	       ((b == MMDVM_FRAME_START) && hotspot_allowed) ||
++	       ((b == MMDVM_FRAME_START) && hotspot_allowed && hostlink_port() == board.host_port) ||
+ #endif
+ 	       ((tnc != NULL) && tnc->claims(b)) || ((cps_handler != NULL) && (lower >= 'a') && (lower <= 'z'));
+ }
+@@ -409,6 +533,10 @@ static void ppp_begin(bool active, uint32_t now)
+ // Only the port's bytes come here, never UDP serial ones
+ static size_t port_ppp(const uint8_t *buf, size_t len, uint32_t now)
+ {
++#if CONFIG_BT_MODULE_TRANSPORT
++	if (hostlink_port() == &atmodule_stream && (bt_mmdvm_header != 0 || bt_mmdvm_left != 0))
++		return 0;	// every byte of an unsupported MMDVM frame stays with its discard state
++#endif
+ 	if (!ppp_on) {
+ 		bool boundary = side_ended || ((now - last_byte_ms) >= CPS_GAP_MS);
+ 
+@@ -465,6 +593,78 @@ static void ppp_switch_now(uint32_t now)
+ }
+ #endif
+ 
++#if CONFIG_BT_MODULE_TRANSPORT
++static void reset_session(void)
++{
++	session_ended = false;
++	reboot_pending = NULL;
++	bt_mmdvm_header = 0;
++	bt_mmdvm_left = 0;
++#if CONFIG_HOTSPOT
++	if (mode == HOSTLINK_HOTSPOT) {
++		leave_hotspot(HOSTLINK_LEAVE_GONE);
++	}
++#endif
++#if CONFIG_NET_PPP
++	ppp_disconnect();
++	ppp_on = false;
++	ppp_switch = -1;
++#endif
++#if CONFIG_DMR_IP_GATEWAY
++	hostlink_net_disconnect();
++	airqCancel(AIRQ_OWNER_GATEWAY, 0);
++#endif
++#if CONFIG_CPS_OPENFW
++	cps_disconnect();
++#endif
++#if CONFIG_CPS_FAST
++	cps_fast_disconnect();
++#endif
++	if (side != NULL && side->reset != NULL) {
++		side->reset();
++	}
++	if (tnc != NULL && tnc->reset != NULL) {
++		tnc->reset();
++	}
++	mode = HOSTLINK_IDLE;
++	side_ended = true;
++	last_byte_ms = last_main_ms = 0;
++	usb_switch = -1;
++	exit_requested = false;
++#if CONFIG_NET_LOCAL && CONFIG_DMR_IP_GATEWAY
++	net_was_on = false;
++#endif
++}
++
++static void port_switch_now(void)
++{
++	int8_t s = port_switch;
++	if (s < 0) {
++		return;
++	}
++	if (selected_port == &atmodule_stream && !session_ended && !atmodule_stream_drained()) {
++		return;
++	}
++	port_switch = -1;
++	atmodule_stream_bind(NULL, NULL, NULL);
++	reset_session();
++	// Discard bytes accumulated on the unselected cable, including a partial request.
++	uint8_t discard[READ_CHUNK];
++	if (board.host_port != NULL) {
++		for (unsigned i = 0; i < 32 && board.host_port->read(discard, sizeof(discard)); i++) {}
++	}
++	selected_port = board.host_port;
++	if (s && board.bt_module != NULL) {
++		if (board.netif != NULL && board.netif->select != NULL) {
++			board.netif->select(false);
++		}
++		atmodule_stream_bind(board.bt_module, hal_millis, end_session);
++		selected_port = &atmodule_stream;
++		atmodule_stream.start();
++	}
++}
++#endif
++
+ void hostlink_settings_changed(void)
+ {
+ #if CONFIG_DMR_IP_GATEWAY
+@@ -522,6 +722,10 @@ static void hostlink_task(void *arg)
+ 	}
+ 
+ 	for (;;) {
++#if CONFIG_BT_MODULE_TRANSPORT
++		port_switch_now();
++		port = hostlink_port();
++#endif
+ 		bool more = port->wait_rx(POLL_MS);
+ 		uint32_t now = hal_millis();
+ 		bool exit_now = exit_requested;
+@@ -533,6 +737,16 @@ static void hostlink_task(void *arg)
+ 		exit_requested = false;
+ 		(void)exit_now;
+ 
++#if CONFIG_BT_MODULE_TRANSPORT
++		if (session_ended) {
++			reset_session();
++		}
++		if (port_switch >= 0) {
++			// Unread old-host bytes make wait_rx return immediately while the last reply still drains.
++			vTaskDelay(1);
++			continue;
++		}
++#endif
+ 		while (more) {
+ 			size_t n = port->read(buf, sizeof(buf));
+ 
+@@ -547,9 +761,24 @@ static void hostlink_task(void *arg)
+ 			}
+ #else
+ 			dispatch(buf, n, now);
++#endif
++#if CONFIG_BT_MODULE_TRANSPORT
++			if (session_ended || port_switch >= 0) {
++				break;
++			}
+ #endif
+ 			now = hal_millis();
+ 		}
++#if CONFIG_BT_MODULE_TRANSPORT
++		if (session_ended) {
++			reset_session();
++			continue;
++		}
++		if (port_switch >= 0) {
++			vTaskDelay(1);
++			continue;
++		}
++#endif
+ #if CONFIG_DMR_IP_GATEWAY
+ 		hostlink_net_control_poll();
+ 		if (hostlink_network_mode()) {
+@@ -557,9 +786,10 @@ static void hostlink_task(void *arg)
+ 			now = hal_millis();
+ #if CONFIG_NET_LOCAL
+ 			net_was_on = true;
+-		} else if (net_was_on) {
++		} else if (net_was_on || CONFIG_BT_MODULE_TRANSPORT) {
+ 			net_was_on = false;
+-			net_poll(now, false);		// back to serial: the services see the link go down (USRP's audio stops)
++			// Keep durable TFTP commits progressing after a wireless disconnect or port switch.
++			net_poll(now, false);		// the services see the link go down (USRP's audio stops)
+ #endif
+ 		}
+ #endif
+@@ -568,6 +798,9 @@ static void hostlink_task(void *arg)
+ #endif
+ #if CONFIG_CPS_FAST
+ 		cps_fast_tick(now);		// the fast codeplug protocol: session time-out, a commit's next sector
++#endif
++#if CONFIG_BT_MODULE_TRANSPORT
++		port_reboot_now(hal_millis());
+ #endif
+ 		usb_switch_now();
+ #if CONFIG_NET_PPP
+diff --git a/core/hostlink/hostlink.h b/core/hostlink/hostlink.h
+index ca6cd18..3d75774 100644
+--- a/core/hostlink/hostlink.h
++++ b/core/hostlink/hostlink.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The host link: one task that owns the board's host port (board.host_port: USB CDC-ACM on the STM32 radios, the
+ // programming cable's UART on others) and hands its byte stream to one protocol at a time:
+ //
+@@ -40,6 +41,7 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ #include "config.h"
++#include "hal_stream.h"
+ 
+ #define HOSTLINK_HOTSPOT_IDLE_MS	20000	// a standard host polls GET_STATUS every 250 ms; 20 s of nothing = gone
+ #define HOSTLINK_HOTSPOT_OPEN_MS	500	// the trial's two frames come this soon after its 0xE0 (a host sends its
+@@ -57,6 +59,21 @@ void hostlink_start(void);
+ // run time (control station passthrough, the link addressing). usb_mode takes effect at the next power-on
+ void hostlink_settings_changed(void);
+ 
++#if CONFIG_BT_MODULE_TRANSPORT
++// Cable at every boot. A menu choice is applied by the host task after the previous reply drains.
++const hal_stream_t *hostlink_port(void);
++bool hostlink_request_port(bool bluetooth);
++bool hostlink_bluetooth_selected(void);
++typedef enum {
++	HOSTLINK_BT_OFF, HOSTLINK_BT_STARTING, HOSTLINK_BT_IDENTIFYING,
++	HOSTLINK_BT_READY, HOSTLINK_BT_CONNECTED, HOSTLINK_BT_FAULT
++} hostlink_bt_state_t;
++// Observed transport status; selecting Bluetooth does not mean a peer has connected.
++hostlink_bt_state_t hostlink_bluetooth_state(void);
++// Reboot after the current wireless reply drains, bounded to 3 s. A lost session cancels it.
++void hostlink_request_reboot(void (*reboot)(void));
++#endif
++
+ hostlink_mode_t hostlink_mode(void);
+ uint32_t hostlink_hotspot_noise(void);	// 0xE0 starts that never opened a session (line noise)
+ 
+@@ -89,6 +106,7 @@ typedef struct {
+ 	uint8_t start;
+ 	size_t (*feed)(const uint8_t *buf, size_t len, uint32_t now_ms);
+ 	bool (*in_frame)(uint32_t now_ms);
++	void (*reset)(void);	// optional: drop partial requests when the selected host goes away
+ } hostlink_side_t;
+ void hostlink_set_side_protocol(const hostlink_side_t *side);
+ // The TNC protocol (KISS for APRS): claims says whether a request starting with byte b is its own (checked in idle
+@@ -99,6 +117,7 @@ typedef struct {
+ 	void (*feed)(const uint8_t *buf, size_t len, uint32_t now_ms);
+ 	bool (*in_frame)(void);
+ 	size_t (*output)(uint8_t *buf, size_t max);
++	void (*reset)(void);	// optional: drop partial frames and queued host output
+ } hostlink_tnc_t;
+ void hostlink_set_tnc(const hostlink_tnc_t *tnc);
+ // Bytes to the host; only from the host link task (the CPS handler, the hotspot, the side protocol)
+diff --git a/core/hostlink/hostlink_net.c b/core/hostlink/hostlink_net.c
+index 7f72df1..b745645 100644
+--- a/core/hostlink/hostlink_net.c
++++ b/core/hostlink/hostlink_net.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The host link's network personality (see hostlink_net.h). No RTOS calls except a short wait for the USB IN
+ // endpoint; the host tests run it with a fake USB link (usb_ncm.h).
+ #include "config.h"
+@@ -9,6 +10,9 @@
+ #include "dmr/ipGateway.h"
+ #include "board.h"
+ #include "hal_time.h"
++#if CONFIG_TFTP
++#include "net/tftp.h"
++#endif
+ #if CONFIG_NET_LOCAL
+ #include "net/net.h"
+ #endif
+@@ -40,6 +44,18 @@ void hostlink_net_set_air(const hostlink_net_air_t *a)
+ 	air = a;
+ }
+ 
++void hostlink_net_disconnect(void)
++{
++	up_out = up_in;
++#if CONFIG_TFTP
++	tftpDisconnect();
++#endif
++	ipGatewayDisconnect();
++#if CONFIG_NET_LOCAL
++	net_poll(hal_millis(), false);
++#endif
++}
++
+ void hostlink_net_init(hostlink_net_serial_fn serial_in)
+ {
+ 	uint8_t host_mac[6], radio_mac[6];
+diff --git a/core/hostlink/hostlink_net.h b/core/hostlink/hostlink_net.h
+index 1e778c8..014ea85 100644
+--- a/core/hostlink/hostlink_net.h
++++ b/core/hostlink/hostlink_net.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The host link's network personality (CONFIG_DMR_IP_GATEWAY): the radio as a USB network adapter (CDC-NCM,
+ // drivers/usb/usb_ncm.h) routing IPv4 over DMR packet data through the IP gateway (core/dmr/ipGateway.h).
+ //
+@@ -69,4 +70,7 @@ typedef struct {
+ void hostlink_net_stats(hostlink_net_stats_t *s);
+ #endif
+ 
++// The selected host went away; discard its pending session.
++void hostlink_net_disconnect(void);
++
+ #endif
+diff --git a/core/hostlink/hostlink_ppp.c b/core/hostlink/hostlink_ppp.c
+index 642d3a1..1cb0386 100644
+--- a/core/hostlink/hostlink_ppp.c
++++ b/core/hostlink/hostlink_ppp.c
+@@ -1,11 +1,13 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The host link's PPP personality (see hostlink_ppp.h). No RTOS calls: the host tests run it against scripted peers
+ // and pppd on a pseudo-terminal.
+ #include "config.h"
+ #if CONFIG_NET_PPP	// the whole file
+ #include <string.h>
+ #include "hostlink/hostlink_ppp.h"
++#include "hostlink/hostlink.h"
+ #include "net/ppp.h"
+ #include "dmr/ipGateway.h"
+ #include "hostlink/hostlink_net.h"
+@@ -94,7 +96,12 @@ const hal_netif_t hostlink_ppp_netif = {
+ 
+ size_t ppp_write(const uint8_t *buf, size_t len)
+ {
+-	return (board.host_port != NULL) ? board.host_port->write(buf, len) : 0;
++#if CONFIG_BT_MODULE_TRANSPORT
++	const hal_stream_t *port = hostlink_port();
++#else
++	const hal_stream_t *port = board.host_port;
++#endif
++	return port != NULL ? port->write(buf, len) : 0;
+ }
+ 
+ void ppp_ip_in(uint8_t *packet, int length)
+diff --git a/core/net/ppp.c b/core/net/ppp.c
+index 90279b4..ac0af81 100644
+--- a/core/net/ppp.c
++++ b/core/net/ppp.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // A minimal PPP with IPCP over HDLC-like framing (see ppp.h). Written from RFC 1661, RFC 1662 and RFC 1332.
+ #include <string.h>
+ #include "net/ppp.h"
+@@ -160,6 +161,13 @@ static void finish(void)
+ 	ipcp.timer = false;
+ }
+ 
++void ppp_disconnect(void)
++{
++	finish();
++	rx_len = 0;
++	rx_esc = rx_bad = false;
++}
++
+ static void timer_start(fsm_t *f)
+ {
+ 	f->timer = true;
+diff --git a/core/net/ppp.h b/core/net/ppp.h
+index a65e864..f98bf64 100644
+--- a/core/net/ppp.h
++++ b/core/net/ppp.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // A minimal PPP (RFC 1661) in HDLC-like framing (RFC 1662) with IPCP (RFC 1332), for IPv4 over a serial host link
+ // (CONFIG_NET_PPP, docs/spec/ppp.md). One link, the radio as the peer that knows both addresses.
+ //
+@@ -75,4 +76,7 @@ uint32_t ppp_local_ip(void);				// our address, 0 = none yet
+ uint32_t ppp_peer_ip(void);				// the address the peer gets, 0 = none yet
+ bool ppp_foreign_start(uint8_t b);			// b starts a request of another protocol on the port
+ 
++// The selected host went away; discard its pending session.
++void ppp_disconnect(void);
++
+ #endif
+diff --git a/core/net/tftp.c b/core/net/tftp.c
+index ab366a4..17376f9 100644
+--- a/core/net/tftp.c
++++ b/core/net/tftp.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // TFTP server (tftp.h, docs/spec/tftp.md), written from RFC 1350, 2347, 2348 and 2349. Lock step: one DATA (read)
+ // or ACK (write) outstanding, resent after the timeout, a duplicate ACK never answered with a DATA (the "Sorcerer's
+ // Apprentice" rule of RFC 1123 4.2.3.1). Block numbers roll over from 65535 to 0, as most clients expect.
+@@ -30,6 +31,7 @@ static uint16_t next_port;
+ static struct {
+ 	uint8_t state;			// tftp_state_t
+ 	uint8_t last;			// LAST_*: the packet to resend
++	bool disconnected;		// finish a durable commit without replying to the departed host
+ 	bool unsent;			// it hasn't gone out yet (busy)
+ 	bool final;			// reading: the last DATA (shorter than blksize) is the one outstanding
+ 	bool opt_blksize, opt_tsize, opt_timeout;	// options to acknowledge
+@@ -139,6 +141,15 @@ static void finish(void)
+ 	t.state = TFTP_IDLE;
+ }
+ 
++void tftpDisconnect(void)
++{
++	if (t.state == TFTP_COMMITTING) {
++		t.disconnected = true;
++	} else {
++		finish();
++	}
++}
++
+ static void fail(int code, const char *msg)
+ {
+ 	send_error(t.peer_ip, t.port, t.peer_port, code, msg);
+@@ -326,7 +337,7 @@ static void request(uint32_t ip, uint16_t port, bool write, const uint8_t *p, in
+ 
+ void tftpReceive(uint32_t srcIp, uint16_t srcPort, uint16_t dstPort, const uint8_t *p, int length, uint32_t now)
+ {
+-	if (io == NULL || length < 2) {
++	if (io == NULL || length < 2 || t.disconnected) {
+ 		return;
+ 	}
+ 	uint16_t op = get16(p);
+@@ -433,6 +444,11 @@ void tftpTick(uint32_t now)
+ 			stats.state = t.state;
+ 			return;
+ 		}
++		if (t.disconnected) {
++			finish();
++			stats.state = TFTP_IDLE;
++			return;
++		}
+ 		if (r != TFTP_OK) {
+ 			t.state = TFTP_IDLE;	// the file callbacks are done with it: no abort
+ 			fail(r & 0xFF, msg != NULL ? msg : "not stored");
+diff --git a/core/net/tftp.h b/core/net/tftp.h
+index cb8762b..c3b4511 100644
+--- a/core/net/tftp.h
++++ b/core/net/tftp.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // A TFTP server (RFC 1350, octet mode only) with the option extension (RFC 2347): blksize (RFC 2348), tsize and
+ // timeout (RFC 2349). One transfer at a time, from a fixed table of files (docs/spec/tftp.md). CONFIG_TFTP.
+ //
+@@ -70,4 +71,7 @@ void tftpReceive(uint32_t srcIp, uint16_t srcPort, uint16_t dstPort, const uint8
+ void tftpTick(uint32_t now);
+ void tftpStats(tftp_stats_t *s);
+ 
++// The selected host went away; discard its pending session.
++void tftpDisconnect(void);
++
+ #endif
+diff --git a/core/stubentry/stub_entry.c b/core/stubentry/stub_entry.c
+index de2045a..c91aa03 100644
+--- a/core/stubentry/stub_entry.c
++++ b/core/stubentry/stub_entry.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The stub entry's firmware glue (see stub_entry.h, docs/spec/stub-entry.md): load the host's RAM-monitor image into a
+ // free RAM span and, once it verifies, hand the SoC to it at run time with no power cycle. The portable state machine
+ // is stub_load.c, the listener of a build without the debug link stub_link.c; this file finds the span through
+@@ -95,6 +96,13 @@ size_t stub_entry_request(const uint8_t *req, uint16_t len, uint8_t *out, size_t
+ 		out[0] = DL_ST_UNAVAILABLE;
+ 		return 1;
+ 	}
++#if CONFIG_BT_MODULE_TRANSPORT
++	// The RAM monitor has no module driver: keep firmware installation on the recovery cable.
++	if (hostlink_port() != board.host_port) {
++		out[0] = DL_ST_UNAVAILABLE;
++		return 1;
++	}
++#endif
+ 	// Never hand the SoC over with the transmitter keyed. Answered before the image is checked, as the debug link
+ 	// always has
+ 	bool tx = on_air();
+@@ -204,10 +212,17 @@ static bool side_in_frame(uint32_t now_ms)
+ 	return dl_parser_in_frame(&parser, now_ms);
+ }
+ 
++static void side_reset(void)
++{
++	dl_parser_init(&parser);
++	parser.reply_cap = STUB_LINK_REPLY_MAX;
++}
++
+ static const hostlink_side_t side = {
+ 	.start = DL_SOF1,
+ 	.feed = side_feed,
+ 	.in_frame = side_in_frame,
++	.reset = side_reset,
+ };
+ 
+ void stub_entry_start(void)
+diff --git a/core/ui/cjk_font_data.c b/core/ui/cjk_font_data.c
+index 12ab86e..41ab23c 100644
+--- a/core/ui/cjk_font_data.c
++++ b/core/ui/cjk_font_data.c
+@@ -6,7 +6,7 @@
+ //
+ // The font's license covers this data: it is a bitmap of its glyphs, not part of RadioFoundry's
+ // MIT-licensed code. Regenerate it, never hand-edit it (docs/dev/translating.md).
+-// 503 glyphs of 16x16 pixels, 32 bytes each, sorted by code point (core/ui/cjk_font.h)
++// 509 glyphs of 16x16 pixels, 32 bytes each, sorted by code point (core/ui/cjk_font.h)
+ //
+ // License of the font data:
+ //
+@@ -107,69 +107,70 @@
+ 
+ #if CONFIG_LANG_ZH
+ const uint16_t cjk_font_cp[] = {
+-	0x201C, 	0x201D, 	0x3001, 	0x3002, 	0x4E00, 	0x4E0A, 	0x4E0B, 	0x4E0D,
+-	0x4E0E, 	0x4E14, 	0x4E1A, 	0x4E1C, 	0x4E24, 	0x4E2A, 	0x4E2D, 	0x4E32,
+-	0x4E34, 	0x4E3A, 	0x4E3B, 	0x4E49, 	0x4E60, 	0x4E86, 	0x4E8E, 	0x4E9A,
+-	0x4E9B, 	0x4EAB, 	0x4EAE, 	0x4EBA, 	0x4EC5, 	0x4ECD, 	0x4ECE, 	0x4ED6,
+-	0x4EF6, 	0x4EFB, 	0x4EFD, 	0x4F1A, 	0x4F4D, 	0x4F4E, 	0x4F53, 	0x4F55,
+-	0x4F59, 	0x4F5C, 	0x4F60, 	0x4F7F, 	0x4F9B, 	0x4FDD, 	0x4FE1, 	0x4FEE,
+-	0x5019, 	0x503C, 	0x504F, 	0x505C, 	0x50A8, 	0x5141, 	0x5143, 	0x5145,
+-	0x5148, 	0x5149, 	0x514B, 	0x5165, 	0x5168, 	0x5170, 	0x5171, 	0x5173,
+-	0x5176, 	0x5177, 	0x5185, 	0x518C, 	0x518D, 	0x5199, 	0x51C6, 	0x51FA,
+-	0x5206, 	0x5207, 	0x5217, 	0x5220, 	0x5229, 	0x522B, 	0x5230, 	0x5236,
+-	0x524D, 	0x526F, 	0x529F, 	0x52A0, 	0x52A1, 	0x52A8, 	0x5305, 	0x5317,
+-	0x5339, 	0x533A, 	0x5355, 	0x5357, 	0x5361, 	0x536B, 	0x5373, 	0x5382,
+-	0x539F, 	0x53C2, 	0x53CC, 	0x53D1, 	0x53D6, 	0x53D7, 	0x53D8, 	0x53E3,
+-	0x53E6, 	0x53EA, 	0x53EB, 	0x53EF, 	0x53F0, 	0x53F7, 	0x540C, 	0x540D,
+-	0x540E, 	0x5426, 	0x542B, 	0x542C, 	0x542F, 	0x544A, 	0x547C, 	0x547D,
+-	0x548C, 	0x5524, 	0x5668, 	0x566A, 	0x56DE, 	0x56F4, 	0x56FA, 	0x56FD,
+-	0x5728, 	0x5730, 	0x5740, 	0x5747, 	0x578B, 	0x57DF, 	0x586B, 	0x589E,
+-	0x58F0, 	0x5904, 	0x5907, 	0x590D, 	0x5916, 	0x591A, 	0x5927, 	0x5929,
+-	0x5931, 	0x597D, 	0x59CB, 	0x5B57, 	0x5B58, 	0x5B66, 	0x5B88, 	0x5B8C,
+-	0x5B9A, 	0x5BA4, 	0x5BB9, 	0x5BBD, 	0x5BC6, 	0x5BF9, 	0x5BFC, 	0x5C04,
+-	0x5C11, 	0x5C1A, 	0x5C31, 	0x5C3D, 	0x5C3E, 	0x5C4F, 	0x5D29, 	0x5DE5,
+-	0x5DEE, 	0x5DF2, 	0x5DF4, 	0x5E26, 	0x5E73, 	0x5E7F, 	0x5E94, 	0x5E95,
+-	0x5EA6, 	0x5EF6, 	0x5EFA, 	0x5F00, 	0x5F02, 	0x5F03, 	0x5F0F, 	0x5F31,
+-	0x5F53, 	0x5F55, 	0x5F69, 	0x5F80, 	0x5F84, 	0x5F85, 	0x5FAE, 	0x5FD7,
+-	0x5FD9, 	0x5FEB, 	0x5FFD, 	0x6001, 	0x6025, 	0x603B, 	0x6062, 	0x606F,
+-	0x60C5, 	0x610F, 	0x6210, 	0x6211, 	0x6216, 	0x6237, 	0x6240, 	0x6253,
+-	0x626B, 	0x627E, 	0x627F, 	0x628A, 	0x62A4, 	0x62A5, 	0x62D2, 	0x62D4,
+-	0x62E8, 	0x62E9, 	0x6301, 	0x6302, 	0x6309, 	0x632F, 	0x6362, 	0x636E,
+-	0x6377, 	0x63A2, 	0x63A5, 	0x63CF, 	0x63D0, 	0x641C, 	0x64A4, 	0x64AD,
+-	0x64CD, 	0x64E6, 	0x652F, 	0x6536, 	0x6539, 	0x653E, 	0x6548, 	0x654F,
+-	0x6570, 	0x6587, 	0x65AD, 	0x65B0, 	0x65B9, 	0x65CB, 	0x65E0, 	0x65E5,
+-	0x65E7, 	0x65F6, 	0x660E, 	0x661F, 	0x662F, 	0x663E, 	0x665A, 	0x667A,
+-	0x6682, 	0x6697, 	0x66F4, 	0x6700, 	0x6709, 	0x670D, 	0x671F, 	0x672A,
+-	0x672B, 	0x672C, 	0x673A, 	0x675F, 	0x6765, 	0x677E, 	0x6784, 	0x679C,
+-	0x67E5, 	0x6807, 	0x680F, 	0x683C, 	0x68C0, 	0x6A21, 	0x6A59, 	0x6B21,
+-	0x6B27, 	0x6B62, 	0x6B63, 	0x6B64, 	0x6B65, 	0x6BB5, 	0x6BD4, 	0x6C42,
+-	0x6C60, 	0x6CD5, 	0x6CE2, 	0x6CE8, 	0x6D32, 	0x6D3B, 	0x6D45, 	0x6D4B,
+-	0x6D77, 	0x6D88, 	0x6DF1, 	0x6DFB, 	0x6E05, 	0x6E38, 	0x6E83, 	0x6E90,
+-	0x6EE1, 	0x6F2B, 	0x6FB3, 	0x7075, 	0x70B9, 	0x70ED, 	0x7136, 	0x7248,
+-	0x72B6, 	0x732E, 	0x7387, 	0x73B0, 	0x7406, 	0x7528, 	0x7531, 	0x7535,
+-	0x753B, 	0x754C, 	0x7559, 	0x7565, 	0x7684, 	0x76CA, 	0x76D1, 	0x76EE,
+-	0x76F4, 	0x7701, 	0x7801, 	0x786E, 	0x793A, 	0x7981, 	0x79BB, 	0x79CD,
+-	0x79D2, 	0x79F0, 	0x79FB, 	0x7A0D, 	0x7A7A, 	0x7A81, 	0x7A97, 	0x7ACB,
+-	0x7AD9, 	0x7B2C, 	0x7B49, 	0x7B51, 	0x7B54, 	0x7B80, 	0x7C7B, 	0x7C89,
+-	0x7CFB, 	0x7D22, 	0x7D27, 	0x7D2B, 	0x7EA2, 	0x7EA7, 	0x7EAC, 	0x7EC4,
+-	0x7ECF, 	0x7ED3, 	0x7ED9, 	0x7EDC, 	0x7EDD, 	0x7EDF, 	0x7EE7, 	0x7EEA,
+-	0x7EED, 	0x7EF4, 	0x7F16, 	0x7F29, 	0x7F51, 	0x7F6E, 	0x7F8E, 	0x7FA4,
+-	0x7FFB, 	0x8005, 	0x8054, 	0x80CC, 	0x80FD, 	0x8111, 	0x81EA, 	0x81F3,
+-	0x81F4, 	0x822A, 	0x822C, 	0x826F, 	0x8272, 	0x8303, 	0x83DC, 	0x84DD,
+-	0x85CF, 	0x884C, 	0x8868, 	0x897F, 	0x89C1, 	0x89C8, 	0x89D2, 	0x89E3,
+-	0x8A00, 	0x8B66, 	0x8BA4, 	0x8BB0, 	0x8BB8, 	0x8BBE, 	0x8BC6, 	0x8BCA,
+-	0x8BD5, 	0x8BDD, 	0x8BE2, 	0x8BE5, 	0x8BE6, 	0x8BED, 	0x8BEF, 	0x8BF4,
+-	0x8BF7, 	0x8BFB, 	0x8C03, 	0x8C10, 	0x8C61, 	0x8D21, 	0x8D25, 	0x8D77,
+-	0x8D85, 	0x8DB3, 	0x8DDD, 	0x8DEF, 	0x8DF3, 	0x8EAB, 	0x8F6C, 	0x8F7D,
+-	0x8F83, 	0x8F91, 	0x8F93, 	0x8FBE, 	0x8FC7, 	0x8FD0, 	0x8FD1, 	0x8FD4,
+-	0x8FD8, 	0x8FD9, 	0x8FDB, 	0x8FDC, 	0x8FDE, 	0x9000, 	0x9001, 	0x9009,
+-	0x901A, 	0x901F, 	0x9053, 	0x9080, 	0x90E8, 	0x914D, 	0x9192, 	0x91CD,
+-	0x91CF, 	0x949F, 	0x94A5, 	0x94AE, 	0x9500, 	0x9501, 	0x9519, 	0x952E,
+-	0x957F, 	0x95ED, 	0x95EE, 	0x95F2, 	0x95F4, 	0x964D, 	0x9650, 	0x9664,
+-	0x9690, 	0x9694, 	0x9699, 	0x96C6, 	0x9700, 	0x9752, 	0x9759, 	0x975E,
+-	0x9762, 	0x97F3, 	0x9875, 	0x9879, 	0x987B, 	0x9884, 	0x9891, 	0x9897,
+-	0x9898, 	0x989C, 	0x98CE, 	0x9A6C, 	0x9AD8, 	0x9EA6, 	0x9EC4, 	0x9ED1,
+-	0x9ED8, 	0xFF08, 	0xFF09, 	0xFF0C, 	0xFF1A, 	0xFF1B, 	0xFF1F,
++	0x201C, 	0x201D, 	0x2191, 	0x2193, 	0x3001, 	0x3002, 	0x4E00, 	0x4E0A,
++	0x4E0B, 	0x4E0D, 	0x4E0E, 	0x4E14, 	0x4E1A, 	0x4E1C, 	0x4E24, 	0x4E2A,
++	0x4E2D, 	0x4E32, 	0x4E34, 	0x4E3A, 	0x4E3B, 	0x4E49, 	0x4E60, 	0x4E86,
++	0x4E8E, 	0x4E9A, 	0x4E9B, 	0x4EAB, 	0x4EAE, 	0x4EBA, 	0x4EC5, 	0x4ECD,
++	0x4ECE, 	0x4ED6, 	0x4EF6, 	0x4EFB, 	0x4EFD, 	0x4F1A, 	0x4F4D, 	0x4F4E,
++	0x4F53, 	0x4F55, 	0x4F59, 	0x4F5C, 	0x4F60, 	0x4F7F, 	0x4FDD, 	0x4FE1,
++	0x4FEE, 	0x5019, 	0x503C, 	0x504F, 	0x505C, 	0x50A8, 	0x5141, 	0x5143,
++	0x5145, 	0x5148, 	0x5149, 	0x514B, 	0x5165, 	0x5168, 	0x5170, 	0x5171,
++	0x5173, 	0x5176, 	0x5177, 	0x5185, 	0x518C, 	0x518D, 	0x5199, 	0x51C6,
++	0x51FA, 	0x5206, 	0x5207, 	0x5217, 	0x5220, 	0x5229, 	0x522B, 	0x5230,
++	0x5236, 	0x524D, 	0x526F, 	0x529F, 	0x52A0, 	0x52A1, 	0x52A8, 	0x5305,
++	0x5317, 	0x5339, 	0x533A, 	0x5355, 	0x5357, 	0x5361, 	0x536B, 	0x5373,
++	0x5382, 	0x539F, 	0x53C2, 	0x53CC, 	0x53D1, 	0x53D6, 	0x53D7, 	0x53D8,
++	0x53E3, 	0x53E6, 	0x53EA, 	0x53EB, 	0x53EF, 	0x53F0, 	0x53F7, 	0x540C,
++	0x540D, 	0x540E, 	0x5426, 	0x542B, 	0x542C, 	0x542F, 	0x544A, 	0x547C,
++	0x547D, 	0x548C, 	0x5524, 	0x5668, 	0x566A, 	0x56DE, 	0x56F4, 	0x56FA,
++	0x56FD, 	0x5728, 	0x5730, 	0x5740, 	0x5747, 	0x578B, 	0x57DF, 	0x586B,
++	0x589E, 	0x58F0, 	0x5904, 	0x5907, 	0x590D, 	0x5916, 	0x591A, 	0x5927,
++	0x5929, 	0x5931, 	0x597D, 	0x59CB, 	0x5B57, 	0x5B58, 	0x5B66, 	0x5B88,
++	0x5B8C, 	0x5B9A, 	0x5BA4, 	0x5BB9, 	0x5BBD, 	0x5BC6, 	0x5BF9, 	0x5BFC,
++	0x5C04, 	0x5C11, 	0x5C1A, 	0x5C31, 	0x5C3D, 	0x5C3E, 	0x5C4F, 	0x5D29,
++	0x5DE5, 	0x5DEE, 	0x5DF2, 	0x5DF4, 	0x5E26, 	0x5E73, 	0x5E7F, 	0x5E94,
++	0x5E95, 	0x5EA6, 	0x5EF6, 	0x5EFA, 	0x5F00, 	0x5F02, 	0x5F03, 	0x5F0F,
++	0x5F31, 	0x5F53, 	0x5F55, 	0x5F69, 	0x5F80, 	0x5F84, 	0x5F85, 	0x5FAE,
++	0x5FD7, 	0x5FD9, 	0x5FEB, 	0x5FFD, 	0x6001, 	0x6025, 	0x603B, 	0x6062,
++	0x606F, 	0x60C5, 	0x610F, 	0x6210, 	0x6211, 	0x6216, 	0x6237, 	0x6240,
++	0x6253, 	0x626B, 	0x627E, 	0x627F, 	0x628A, 	0x62A4, 	0x62A5, 	0x62D2,
++	0x62D4, 	0x62E8, 	0x62E9, 	0x6301, 	0x6302, 	0x6309, 	0x632F, 	0x6362,
++	0x636E, 	0x6377, 	0x63A2, 	0x63A5, 	0x63CF, 	0x63D0, 	0x641C, 	0x64A4,
++	0x64AD, 	0x64CD, 	0x64E6, 	0x652F, 	0x6536, 	0x6539, 	0x653E, 	0x6545,
++	0x6548, 	0x654F, 	0x6570, 	0x6587, 	0x65AD, 	0x65B0, 	0x65B9, 	0x65CB,
++	0x65E0, 	0x65E5, 	0x65E7, 	0x65F6, 	0x660E, 	0x661F, 	0x662F, 	0x663E,
++	0x665A, 	0x667A, 	0x6682, 	0x6697, 	0x66F4, 	0x6700, 	0x6709, 	0x670D,
++	0x671F, 	0x672A, 	0x672B, 	0x672C, 	0x673A, 	0x675F, 	0x6765, 	0x677E,
++	0x6784, 	0x679C, 	0x67E5, 	0x6807, 	0x680F, 	0x683C, 	0x68C0, 	0x6A21,
++	0x6A59, 	0x6B21, 	0x6B27, 	0x6B62, 	0x6B63, 	0x6B64, 	0x6B65, 	0x6BB5,
++	0x6BD4, 	0x6C42, 	0x6C60, 	0x6CD5, 	0x6CE2, 	0x6CE8, 	0x6D32, 	0x6D3B,
++	0x6D45, 	0x6D4B, 	0x6D77, 	0x6D88, 	0x6DF1, 	0x6DFB, 	0x6E05, 	0x6E38,
++	0x6E83, 	0x6E90, 	0x6EE1, 	0x6F2B, 	0x6FB3, 	0x7075, 	0x70B9, 	0x70ED,
++	0x7136, 	0x7248, 	0x7259, 	0x72B6, 	0x732E, 	0x7387, 	0x73B0, 	0x7406,
++	0x7528, 	0x7531, 	0x7535, 	0x753B, 	0x754C, 	0x7559, 	0x7565, 	0x7684,
++	0x76CA, 	0x76D1, 	0x76EE, 	0x76F4, 	0x7701, 	0x7801, 	0x786E, 	0x793A,
++	0x7981, 	0x79BB, 	0x79CD, 	0x79D2, 	0x79F0, 	0x79FB, 	0x7A0D, 	0x7A7A,
++	0x7A81, 	0x7A97, 	0x7ACB, 	0x7AD9, 	0x7AEF, 	0x7B2C, 	0x7B49, 	0x7B51,
++	0x7B54, 	0x7B80, 	0x7C7B, 	0x7C89, 	0x7CFB, 	0x7D22, 	0x7D27, 	0x7D2B,
++	0x7EA2, 	0x7EA7, 	0x7EAC, 	0x7EBF, 	0x7EC4, 	0x7ECF, 	0x7ED3, 	0x7ED9,
++	0x7EDC, 	0x7EDD, 	0x7EDF, 	0x7EE7, 	0x7EEA, 	0x7EED, 	0x7EF4, 	0x7F16,
++	0x7F29, 	0x7F51, 	0x7F6E, 	0x7F8E, 	0x7FA4, 	0x7FFB, 	0x8005, 	0x8054,
++	0x80CC, 	0x80FD, 	0x8111, 	0x81EA, 	0x81F3, 	0x81F4, 	0x822A, 	0x822C,
++	0x826F, 	0x8272, 	0x8303, 	0x83DC, 	0x84DD, 	0x85CF, 	0x884C, 	0x8868,
++	0x897F, 	0x89C1, 	0x89C8, 	0x89D2, 	0x89E3, 	0x8A00, 	0x8B66, 	0x8BA4,
++	0x8BB0, 	0x8BB8, 	0x8BBE, 	0x8BC6, 	0x8BCA, 	0x8BD5, 	0x8BDD, 	0x8BE2,
++	0x8BE5, 	0x8BE6, 	0x8BED, 	0x8BEF, 	0x8BF4, 	0x8BF7, 	0x8BFB, 	0x8C03,
++	0x8C10, 	0x8C61, 	0x8D21, 	0x8D25, 	0x8D77, 	0x8D85, 	0x8DB3, 	0x8DDD,
++	0x8DEF, 	0x8DF3, 	0x8EAB, 	0x8F6C, 	0x8F7D, 	0x8F83, 	0x8F91, 	0x8F93,
++	0x8FBE, 	0x8FC7, 	0x8FD0, 	0x8FD1, 	0x8FD4, 	0x8FD8, 	0x8FD9, 	0x8FDB,
++	0x8FDC, 	0x8FDE, 	0x9000, 	0x9001, 	0x9009, 	0x901A, 	0x901F, 	0x9053,
++	0x9080, 	0x90E8, 	0x914D, 	0x9192, 	0x91CD, 	0x91CF, 	0x949F, 	0x94A5,
++	0x94AE, 	0x9500, 	0x9501, 	0x9519, 	0x952E, 	0x957F, 	0x95ED, 	0x95EE,
++	0x95F2, 	0x95F4, 	0x964D, 	0x9650, 	0x9664, 	0x9690, 	0x9694, 	0x9699,
++	0x969C, 	0x96C6, 	0x9700, 	0x9752, 	0x9759, 	0x975E, 	0x9762, 	0x97F3,
++	0x9875, 	0x9879, 	0x987B, 	0x9884, 	0x9891, 	0x9897, 	0x9898, 	0x989C,
++	0x98CE, 	0x9A6C, 	0x9AD8, 	0x9EA6, 	0x9EC4, 	0x9ED1, 	0x9ED8, 	0xFF08,
++	0xFF09, 	0xFF0C, 	0xFF1A, 	0xFF1B, 	0xFF1F,
+ };
+ 
+ const uint8_t cjk_font_bits[] = {
+@@ -207,6 +208,40 @@ const uint8_t cjk_font_bits[] = {
+ 	0x00, 0x00,
+ 	0x00, 0x00,
+ 	0x00, 0x00,
++	/* U+2191 "\xE2\x86\x91" */
++	0x01, 0x80,
++	0x01, 0x80,
++	0x03, 0xC0,
++	0x07, 0xE0,
++	0x0D, 0xB0,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x00, 0x00,
++	/* U+2193 "\xE2\x86\x93" */
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x01, 0x80,
++	0x0D, 0xB0,
++	0x07, 0xE0,
++	0x03, 0xC0,
++	0x01, 0x80,
++	0x00, 0x00,
++	0x00, 0x00,
+ 	/* U+3001 "\xE3\x80\x81" */
+ 	0x00, 0x00,
+ 	0x00, 0x00,
+@@ -921,23 +956,6 @@ const uint8_t cjk_font_bits[] = {
+ 	0x13, 0xFC,
+ 	0x16, 0x0E,
+ 	0x00, 0x00,
+-	/* U+4F9B "\xE4\xBE\x9B" */
+-	0x09, 0x88,
+-	0x09, 0x88,
+-	0x19, 0x88,
+-	0x33, 0xFE,
+-	0x37, 0xFE,
+-	0x71, 0x88,
+-	0xF1, 0x88,
+-	0x31, 0x88,
+-	0x31, 0x98,
+-	0x37, 0xFE,
+-	0x30, 0x00,
+-	0x31, 0x88,
+-	0x31, 0x0C,
+-	0x32, 0x06,
+-	0x36, 0x02,
+-	0x00, 0x00,
+ 	/* U+4FDD "\xE4\xBF\x9D" */
+ 	0x0F, 0xFC,
+ 	0x0B, 0xFE,
+@@ -4219,6 +4237,23 @@ const uint8_t cjk_font_bits[] = {
+ 	0x66, 0xCE,
+ 	0x4D, 0x82,
+ 	0x00, 0x00,
++	/* U+6545 "\xE6\x95\x85" */
++	0x18, 0x60,
++	0x18, 0x40,
++	0x18, 0x40,
++	0x7F, 0xFE,
++	0x18, 0xC4,
++	0x18, 0xC4,
++	0x19, 0xCC,
++	0x3F, 0x6C,
++	0x7E, 0x68,
++	0x62, 0x38,
++	0x62, 0x30,
++	0x62, 0x38,
++	0x7E, 0x6C,
++	0x61, 0xCE,
++	0x01, 0x02,
++	0x00, 0x00,
+ 	/* U+6548 "\xE6\x95\x88" */
+ 	0x18, 0x30,
+ 	0x08, 0x20,
+@@ -5477,6 +5512,23 @@ const uint8_t cjk_font_bits[] = {
+ 	0x47, 0x6E,
+ 	0x47, 0xC6,
+ 	0x00, 0x00,
++	/* U+7259 "\xE7\x89\x99" */
++	0x00, 0x00,
++	0x3F, 0xFC,
++	0x00, 0x30,
++	0x18, 0x30,
++	0x10, 0x30,
++	0x10, 0x30,
++	0x3F, 0xFE,
++	0x3F, 0xFE,
++	0x00, 0xF0,
++	0x01, 0xB0,
++	0x07, 0x30,
++	0x0C, 0x30,
++	0x38, 0x30,
++	0x60, 0x30,
++	0x00, 0xE0,
++	0x00, 0x00,
+ 	/* U+72B6 "\xE7\x8A\xB6" */
+ 	0x08, 0x60,
+ 	0x08, 0x6C,
+@@ -6038,6 +6090,23 @@ const uint8_t cjk_font_bits[] = {
+ 	0x01, 0xFE,
+ 	0x01, 0x86,
+ 	0x00, 0x00,
++	/* U+7AEF "\xE7\xAB\xAF" */
++	0x30, 0x20,
++	0x11, 0x26,
++	0x11, 0x26,
++	0x7F, 0xFE,
++	0x01, 0xFC,
++	0x4C, 0x00,
++	0x6F, 0xFE,
++	0x68, 0x20,
++	0x29, 0xFE,
++	0x2B, 0xFE,
++	0x2B, 0x5A,
++	0x1F, 0x5A,
++	0x7B, 0x5A,
++	0x03, 0x5A,
++	0x03, 0x5E,
++	0x00, 0x00,
+ 	/* U+7B2C "\xE7\xAC\xAC" */
+ 	0x10, 0x60,
+ 	0x1F, 0x7E,
+@@ -6276,6 +6345,23 @@ const uint8_t cjk_font_bits[] = {
+ 	0x70, 0x2C,
+ 	0x00, 0x20,
+ 	0x00, 0x00,
++	/* U+7EBF "\xE7\xBA\xBF" */
++	0x18, 0x68,
++	0x18, 0x6C,
++	0x10, 0x64,
++	0x30, 0xFE,
++	0x25, 0xE0,
++	0x7C, 0x60,
++	0x78, 0x7E,
++	0x11, 0xF8,
++	0x35, 0x22,
++	0x7C, 0x26,
++	0x60, 0x3C,
++	0x04, 0x38,
++	0x3C, 0x72,
++	0x61, 0xDA,
++	0x01, 0x0E,
++	0x00, 0x00,
+ 	/* U+7EC4 "\xE7\xBB\x84" */
+ 	0x08, 0x00,
+ 	0x18, 0xFC,
+@@ -8248,6 +8334,23 @@ const uint8_t cjk_font_bits[] = {
+ 	0x66, 0x22,
+ 	0x60, 0xE0,
+ 	0x00, 0x00,
++	/* U+969C "\xE9\x9A\x9C" */
++	0x78, 0x60,
++	0x7F, 0xFE,
++	0x48, 0x88,
++	0x48, 0x98,
++	0x5B, 0xFE,
++	0x59, 0xFC,
++	0x49, 0xFC,
++	0x4D, 0x0C,
++	0x4D, 0xFC,
++	0x4D, 0x0C,
++	0x59, 0xF8,
++	0x43, 0xFE,
++	0x43, 0xFE,
++	0x40, 0x20,
++	0x40, 0x20,
++	0x00, 0x00,
+ 	/* U+96C6 "\xE9\x9B\x86" */
+ 	0x08, 0x80,
+ 	0x1F, 0xFC,
+@@ -8726,5 +8829,5 @@ const uint8_t cjk_font_bits[] = {
+ 	0x00, 0x00,
+ };
+ 
+-const uint16_t cjk_font_count = 503;
++const uint16_t cjk_font_count = 509;
+ #endif
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index a057ddd..24fdf4a 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4832,6 +4832,11 @@ msgctxt "SET_LABEL_DPRS_PTT"
+ msgid "D-PRS on PTT"
+ msgstr "D-PRS al pulsar PTT"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_HOST_CABLE"
++msgid "Cable"
++msgstr "Cable"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_HOTSPOT_ALLOWED"
+ msgid "Hotspot allowed"
+@@ -4877,6 +4882,16 @@ msgctxt "SET_LABEL_USB_ADDRESS"
+ msgid "USB address"
+ msgstr "Dirección USB"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_HOST_PORT"
++msgid "Host port"
++msgstr "Puerto del host"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_ROW_BLUETOOTH_STATUS"
++msgid "Bluetooth status"
++msgstr "Estado Bluetooth"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_ROW_DATA_SERVICES"
+ msgid "Data services"
+@@ -5117,6 +5132,31 @@ msgctxt "WHY_DMR_POSITION_NOT_IN_BUILD"
+ msgid "DMR position: not in this build"
+ msgstr "Posición DMR: no disponible"
+ 
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_STARTING"
++msgid "Starting"
++msgstr "Iniciando"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_IDENTIFYING"
++msgid "Identifying"
++msgstr "Identificando"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_READY"
++msgid "Ready"
++msgstr "Listo"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_CONNECTED"
++msgid "Connected"
++msgstr "Conectado"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_FAULT"
++msgid "Fault"
++msgstr "Error"
++
+ #: core/ui/ui_menus.c
+ msgctxt "GPS_POSITION_SAVED"
+ msgid "GPS position saved"
+@@ -5127,6 +5167,11 @@ msgctxt "NO_CURRENT_GPS_FIX"
+ msgid "No current GPS fix"
+ msgstr "Sin posición GPS actual"
+ 
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_TOAST_CABLE_RESTART"
++msgid "Cable after restart"
++msgstr "Cable al reiniciar"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_TOAST_SAVED_AS_YOU_CHANGE"
+ msgid "Settings are saved as you change them"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index f210277..8082471 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4832,6 +4832,11 @@ msgctxt "SET_LABEL_DPRS_PTT"
+ msgid "D-PRS on PTT"
+ msgstr "D-PRS sur PTT"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_HOST_CABLE"
++msgid "Cable"
++msgstr "Câble"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_HOTSPOT_ALLOWED"
+ msgid "Hotspot allowed"
+@@ -4877,6 +4882,16 @@ msgctxt "SET_LABEL_USB_ADDRESS"
+ msgid "USB address"
+ msgstr "Adresse USB"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_HOST_PORT"
++msgid "Host port"
++msgstr "Port hôte"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_ROW_BLUETOOTH_STATUS"
++msgid "Bluetooth status"
++msgstr "État Bluetooth"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_ROW_DATA_SERVICES"
+ msgid "Data services"
+@@ -5117,6 +5132,31 @@ msgctxt "WHY_DMR_POSITION_NOT_IN_BUILD"
+ msgid "DMR position: not in this build"
+ msgstr "Pos. DMR non dispo."
+ 
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_STARTING"
++msgid "Starting"
++msgstr "Démarrage"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_IDENTIFYING"
++msgid "Identifying"
++msgstr "Identification"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_READY"
++msgid "Ready"
++msgstr "Prêt"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_CONNECTED"
++msgid "Connected"
++msgstr "Connecté"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_FAULT"
++msgid "Fault"
++msgstr "Erreur"
++
+ #: core/ui/ui_menus.c
+ msgctxt "GPS_POSITION_SAVED"
+ msgid "GPS position saved"
+@@ -5127,6 +5167,11 @@ msgctxt "NO_CURRENT_GPS_FIX"
+ msgid "No current GPS fix"
+ msgstr "Pas de position GPS actuelle"
+ 
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_TOAST_CABLE_RESTART"
++msgid "Cable after restart"
++msgstr "Câble au redémarrage"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_TOAST_SAVED_AS_YOU_CHANGE"
+ msgid "Settings are saved as you change them"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 585cb45..930cf4d 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4832,6 +4832,11 @@ msgctxt "SET_LABEL_DPRS_PTT"
+ msgid "D-PRS on PTT"
+ msgstr "D-PRS su PTT"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_HOST_CABLE"
++msgid "Cable"
++msgstr "Cavo"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_HOTSPOT_ALLOWED"
+ msgid "Hotspot allowed"
+@@ -4877,6 +4882,16 @@ msgctxt "SET_LABEL_USB_ADDRESS"
+ msgid "USB address"
+ msgstr "Indirizzo USB"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_HOST_PORT"
++msgid "Host port"
++msgstr "Porta host"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_ROW_BLUETOOTH_STATUS"
++msgid "Bluetooth status"
++msgstr "Stato Bluetooth"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_ROW_DATA_SERVICES"
+ msgid "Data services"
+@@ -5117,6 +5132,31 @@ msgctxt "WHY_DMR_POSITION_NOT_IN_BUILD"
+ msgid "DMR position: not in this build"
+ msgstr "Posizione DMR: non in questa build"
+ 
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_STARTING"
++msgid "Starting"
++msgstr "Avvio"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_IDENTIFYING"
++msgid "Identifying"
++msgstr "Identificazione"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_READY"
++msgid "Ready"
++msgstr "Pronto"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_CONNECTED"
++msgid "Connected"
++msgstr "Connesso"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_FAULT"
++msgid "Fault"
++msgstr "Errore"
++
+ #: core/ui/ui_menus.c
+ msgctxt "GPS_POSITION_SAVED"
+ msgid "GPS position saved"
+@@ -5127,6 +5167,11 @@ msgctxt "NO_CURRENT_GPS_FIX"
+ msgid "No current GPS fix"
+ msgstr "Nessun fix GPS attuale"
+ 
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_TOAST_CABLE_RESTART"
++msgid "Cable after restart"
++msgstr "Cavo dopo il riavvio"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_TOAST_SAVED_AS_YOU_CHANGE"
+ msgid "Settings are saved as you change them"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 9966b75..dac3f9a 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4834,6 +4834,11 @@ msgctxt "SET_LABEL_DPRS_PTT"
+ msgid "D-PRS on PTT"
+ msgstr "按 PTT 发送 D-PRS"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_HOST_CABLE"
++msgid "Cable"
++msgstr "连接线"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_HOTSPOT_ALLOWED"
+ msgid "Hotspot allowed"
+@@ -4879,6 +4884,16 @@ msgctxt "SET_LABEL_USB_ADDRESS"
+ msgid "USB address"
+ msgstr "USB 地址"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_HOST_PORT"
++msgid "Host port"
++msgstr "主机端口"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_ROW_BLUETOOTH_STATUS"
++msgid "Bluetooth status"
++msgstr "蓝牙状态"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_ROW_DATA_SERVICES"
+ msgid "Data services"
+@@ -5119,6 +5134,31 @@ msgctxt "WHY_DMR_POSITION_NOT_IN_BUILD"
+ msgid "DMR position: not in this build"
+ msgstr "DMR 定位：本版本无"
+ 
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_STARTING"
++msgid "Starting"
++msgstr "正在启动"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_IDENTIFYING"
++msgid "Identifying"
++msgstr "正在识别"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_READY"
++msgid "Ready"
++msgstr "就绪"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_CONNECTED"
++msgid "Connected"
++msgstr "已连接"
++
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_STATE_FAULT"
++msgid "Fault"
++msgstr "故障"
++
+ #: core/ui/ui_menus.c
+ msgctxt "GPS_POSITION_SAVED"
+ msgid "GPS position saved"
+@@ -5129,6 +5169,11 @@ msgctxt "NO_CURRENT_GPS_FIX"
+ msgid "No current GPS fix"
+ msgstr "当前无 GPS 定位"
+ 
++#: core/ui/ui_menus.c
++msgctxt "BLUETOOTH_TOAST_CABLE_RESTART"
++msgid "Cable after restart"
++msgstr "重启后使用连接线"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_TOAST_SAVED_AS_YOU_CHANGE"
+ msgid "Settings are saved as you change them"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 5909092..94b6985 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2909,6 +2909,15 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ #endif
+ 	now = now_ms;
+ 	ui_st.now_ms = now_ms;
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK && CONFIG_UI_SETTINGS
++	static ui_bluetooth_state_t bt_seen;
++	ui_bluetooth_state_t bt_state = ui_svc_bluetooth_state();
++	if (bt_state != bt_seen) {
++		bt_seen = bt_state;
++		if (ui_frame()->scr == SCR_GROUP)
++			dirty = true;
++	}
++#endif
+ #if CONFIG_RSSI_GRAPH
+ 	if (ui_app_rssi_graph_open())
+ 		ui_rssi_tick(v, now_ms);
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index e7b3e09..014efd8 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8532,7 +8532,7 @@ static const ui_scr_def_t tone_scan_screen = {
+ 
+ typedef enum { ST_TOGGLE, ST_LIST, ST_NUMBER, ST_ACTION } set_type_t;
+ enum { SA_DIAG, SA_FIRMWARE, SA_CODEPLUG, SA_RESET, SA_MY_RADIO, SA_CRASH, SA_LANGUAGE, SA_HARDWARE, SA_FIXED_POS, SA_DATA_SERVICES,
+-       SA_BL_TEST, SA_PIN_CHANGE, SA_PIN_REMOVE, SA_PIN_CPS_SETUP, SA_PIN_CPS_ACCESS, SA_READ_PIN_SET, SA_READ_PIN_REMOVE, SA_SAVE_GPS_POS, SA_DSTAR_MESSAGE };
++       SA_BL_TEST, SA_PIN_CHANGE, SA_PIN_REMOVE, SA_PIN_CPS_SETUP, SA_PIN_CPS_ACCESS, SA_READ_PIN_SET, SA_READ_PIN_REMOVE, SA_SAVE_GPS_POS, SA_DSTAR_MESSAGE, SA_BT_STATUS };
+ 
+ typedef struct {
+ 	tr_id_t name;			// TRN; TR_NONE for a key's row (set_name)
+@@ -8991,6 +8991,10 @@ static const set_item_t s_location[] = {
+ 	TOGGLE(TRN(SET_LABEL_DPRS_PTT, "D-PRS on PTT"), "D-STAR APRS position", UI_SET_DSTAR_DPRS),
+ #endif
+ };
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++static const int16_t v_hostport[] = { 0, 1 };
++static const tr_id_t n_hostport[] = { TRN(SET_VALUE_HOST_CABLE, "Cable"), TRX(SET_VALUE_HOST_BLUETOOTH, "Bluetooth") };
++#endif
+ static const set_item_t s_connections[] = {
+ 	TOGGLE(TRN(SET_LABEL_HOTSPOT_ALLOWED, "Hotspot allowed"), "MMDVM", UI_SET_HOTSPOT_AUTO),
+ 	TOGGLE(TRN(SET_LABEL_ANSWER_RADIO_CHECKS, "Answer radio checks"), NULL, UI_SET_CHECK_REPLY),
+@@ -9016,6 +9020,11 @@ static const set_item_t s_connections[] = {
+ 	LIST(TRN(SET_LABEL_USB_ADDRESS, "USB address"), "dispatch IP link", UI_SET_USB_FIXED_LINK, v_netlink,
+ 		n_netlink),
+ #endif
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	LIST(TRN(SET_LABEL_HOST_PORT, "Host port"), "Bluetooth wireless cable recovery", UI_SET_HOST_PORT,
++		v_hostport, n_hostport),
++	ACTION(TRN(SET_ROW_BLUETOOTH_STATUS, "Bluetooth status"), "wireless connection ready fault", SA_BT_STATUS),
++#endif
+ #if DATA_IDS	// last, so the rows above keep their places
+ 	ACTION(TRN(SET_ROW_DATA_SERVICES, "Data services"), "ARS registration presence server IP gateway off-net",
+ 		SA_DATA_SERVICES),
+@@ -9163,6 +9172,11 @@ static uint16_t hwopt_visible(void)
+ // shown disabled
+ static bool set_hidden(const set_item_t *s)
+ {
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	if ((s->type == ST_LIST && s->id == UI_SET_HOST_PORT) ||
++	    (s->type == ST_ACTION && s->id == SA_BT_STATUS))
++		return board.bt_module == NULL;
++#endif
+ #if RFOUNDRY_HWOPTS
+ 	if (s->type == ST_ACTION && s->id == SA_HARDWARE)
+ 		return hwopt_visible() == 0;	// none, or every one detected
+@@ -9472,6 +9486,20 @@ static void set_range(const set_item_t *s, int32_t *lo, int32_t *hi)
+ #endif
+ }
+ 
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++static const char *bluetooth_status_text(void)
++{
++	switch (ui_svc_bluetooth_state()) {
++	case UI_BT_STARTING: return TR(BLUETOOTH_STATE_STARTING, "Starting");
++	case UI_BT_IDENTIFYING: return TR(BLUETOOTH_STATE_IDENTIFYING, "Identifying");
++	case UI_BT_READY: return TR(BLUETOOTH_STATE_READY, "Ready");
++	case UI_BT_CONNECTED: return TR(BLUETOOTH_STATE_CONNECTED, "Connected");
++	case UI_BT_FAULT: return TR(BLUETOOTH_STATE_FAULT, "Fault");
++	default: return TR(VALUE_OFF, "Off");
++	}
++}
++#endif
++
+ static void group_item(uint16_t i, ui_item_t *it)
+ {
+ 	const set_item_t *s = set_item_at(i);
+@@ -9483,6 +9511,10 @@ static void group_item(uint16_t i, ui_item_t *it)
+ 		set_value_text(s, edit ? set_value : ui_svc_setting_get(s->id), it->value, sizeof it->value);
+ 	else if (s->id == SA_LANGUAGE)
+ 		str_copy(it->value, sizeof it->value, lang_name(lang_current()));
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	else if (s->id == SA_BT_STATUS)
++		str_copy(it->value, sizeof it->value, bluetooth_status_text());
++#endif
+ 	if (s->id == UI_SET_PRIVACY_KEY && s->type == ST_NUMBER && !edit && ui_svc_setting_get(UI_SET_PRIVACY_TYPE) == 0)
+ 		strcpy(it->value, "-");
+ 	if (s->id == UI_SET_MIC_GAIN && !edit && mic_agc_on())
+@@ -9575,6 +9607,9 @@ static void group_select(uint16_t i, bool hold)
+ #endif
+ 		case SA_RESET: ui_push(SCR_CONFIRM, 0); break;
+ 		case SA_LANGUAGE: ui_push(SCR_LANGUAGE, 0); break;
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++		case SA_BT_STATUS: ui_toast(bluetooth_status_text()); break;
++#endif
+ #if DATA_IDS
+ 		case SA_DATA_SERVICES: ui_push(SCR_DATA_SERVICES, 0); break;
+ #if CONFIG_BACKLIGHT_TEST
+@@ -9601,8 +9636,14 @@ static void group_select(uint16_t i, bool hold)
+ 	default:
+ 		break;
+ 	}
+-	if (hold && !set_editing && s->type != ST_ACTION)
+-		ui_toast(TR(SET_TOAST_SAVED_AS_YOU_CHANGE, "Settings are saved as you change them"));
++	if (hold && !set_editing && s->type != ST_ACTION) {
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++		if (s->id == UI_SET_HOST_PORT)
++			ui_toast(TR(BLUETOOTH_TOAST_CABLE_RESTART, "Cable after restart"));
++		else
++#endif
++			ui_toast(TR(SET_TOAST_SAVED_AS_YOU_CHANGE, "Settings are saved as you change them"));
++	}
+ }
+ 
+ static bool group_key(const input_event_t *ev)
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 7074d1a..a921edf 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -511,3 +511,4 @@ typedef enum {
++	UI_SET_HOST_PORT,	// session-only Cable / Bluetooth transport; always Cable after restart
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+@@ -519,6 +520,11 @@ enum {
+ 	UI_ACCENT_DEFAULT, UI_ACCENT_RED, UI_ACCENT_ORANGE, UI_ACCENT_YELLOW, UI_ACCENT_TEAL, UI_ACCENT_BLUE,
+ 	UI_ACCENT_PURPLE, UI_ACCENT_PINK, UI_ACCENT_COUNT
+ };
++typedef enum {
++	UI_BT_OFF, UI_BT_STARTING, UI_BT_IDENTIFYING, UI_BT_READY, UI_BT_CONNECTED, UI_BT_FAULT
++} ui_bluetooth_state_t;
++ui_bluetooth_state_t ui_svc_bluetooth_state(void);
++
+ int32_t ui_svc_setting_get(uint8_t id);
+ bool ui_svc_setting_set(uint8_t id, int32_t value);
+ // The RAM table behind the stub (defaults until set): for the settings no package stores
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index d2102a6..87c3b8b 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -159,6 +159,20 @@ static uint16_t data_row_key(uint8_t id)
+ static bool data_id_post(uint16_t key, uint32_t id);	// a job too: the key's write is the housekeeping task's
+ #endif
+ 
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++ui_bluetooth_state_t ui_svc_bluetooth_state(void)
++{
++	switch (hostlink_bluetooth_state()) {
++	case HOSTLINK_BT_STARTING: return UI_BT_STARTING;
++	case HOSTLINK_BT_IDENTIFYING: return UI_BT_IDENTIFYING;
++	case HOSTLINK_BT_READY: return UI_BT_READY;
++	case HOSTLINK_BT_CONNECTED: return UI_BT_CONNECTED;
++	case HOSTLINK_BT_FAULT: return UI_BT_FAULT;
++	default: return UI_BT_OFF;
++	}
++}
++#endif
++
+ int32_t ui_svc_setting_get(uint8_t id)
+ {
+ 	radio_settings_t rs;
+@@ -470,6 +484,10 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 		settings_read(&st);
+ 		return settings_crash_contact(&st);
+ #endif
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	case UI_SET_HOST_PORT:
++		return hostlink_bluetooth_selected();
++#endif
+ #if CONFIG_USB_NETWORK && CONFIG_HOSTLINK
+ 	case UI_SET_USB_BOOT_NET:
+ 		settings_read(&st);
+@@ -850,6 +868,10 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ #else
+ 		return false;
+ #endif
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	case UI_SET_HOST_PORT:
++		return (value == 0 || value == 1) && hostlink_request_port(value != 0);
++#endif
+ #if CONFIG_USB_NETWORK && CONFIG_HOSTLINK
+ 	case UI_SET_USB_BOOT_NET:
+ 	case UI_SET_PC_ENDPOINT:
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+index 686022e..21b14d4 100644
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -256,5 +256,6 @@ bool ui_svc_ram_set(uint8_t id, int32_t value)
+ 	return true;
+ }
+ 
++WEAK ui_bluetooth_state_t ui_svc_bluetooth_state(void) { return UI_BT_OFF; }
+ WEAK int32_t ui_svc_setting_get(uint8_t id) { return ui_svc_ram_get(id); }
+ WEAK bool ui_svc_setting_set(uint8_t id, int32_t value) { return ui_svc_ram_set(id, value); }
+diff --git a/docs/spec/bt-module-transport.md b/docs/spec/bt-module-transport.md
+new file mode 100644
+index 0000000..785e676
+--- /dev/null
++++ b/docs/spec/bt-module-transport.md
+@@ -0,0 +1,90 @@
++<!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 The RadioFoundry Authors -->
++<!-- Copyright (c) 2026 lyra XE1POC (changes) -->
++
++# Bluetooth module host transport
++
++`CONFIG_BT_MODULE_TRANSPORT` adds a bounded host byte stream through an external AT-command module.
++It requires `CONFIG_HOSTLINK`. The board provides `bt_module`, its raw UART, control line, flush/error hooks,
++startup timing and module profile. `CAP_BT_DATA` describes data transport, not an audio accessory.
++Electrical wiring and the source of its measurements belong on the board's hardware page.
++
++## Selection and recovery
++
++**Settings > Connections > Host port** selects Cable or Bluetooth. Every boot starts on Cable; the selection
++is volatile and the settings record layout is unchanged. **Bluetooth status** reports Off, Starting, Identifying,
++Ready, Connected or Fault. Ready means the module answered its identity query; Connected means the data link has
++received a complete host envelope. Neither state asserts that headset audio works.
++
++Only the selected port feeds the host dispatcher. Switching discards the unselected cable's queued bytes and ends
++the previous session. A Bluetooth reply may drain before switching; a missing acknowledgement reaches the bounded
++command timeout. Selecting Cable disables the module control line and its UART receive interrupts. A flush must
++not re-enable the receive interrupt while the module is disabled. Selecting Bluetooth again retries a failed start.
++
++The module has no verified BLE authentication contract. Selecting the wireless port explicitly exposes its host
++protocols to nearby clients until Cable is selected or the radio restarts. A classic pairing PIN is not proof of
++BLE access control. Firmware installation through the RAM monitor is refused on Bluetooth because that monitor
++does not implement this transport. MMDVM frames are discarded in their entirety; its timing-sensitive hotspot
++mode remains on the cable. PTT accessory events are counted and ignored.
++
++## Lifecycle
++
++The UART is configured before the module is enabled. Startup waits for a complete `+READY` line, then sends
++`AT+VER?\r\n`. A nonempty, bounded `+VER:` response identifies the module without requiring a separate `OK`.
++The profile may constrain that version string. The read-only identity query may retry after 500 ms within the
++overall identity deadline. Receive bytes are processed before deciding to retry, including a reply arriving
++exactly at that interval. Transmitted data is never retried after uncertain delivery.
++
++The default profile uses a 5-second READY timeout, 2-second identity/command timeout, and 500-millisecond
++incomplete-envelope timeout. Startup line noise is counted; later UART errors fault the link. A fault disables
++the module until the user explicitly selects it again. Unexpected READY tears down the old host session and
++begins identification again.
++
++## Framing and bounds
++
++| Direction | Envelope |
++| --- | --- |
++| MCU to module | `AT+DATA=00,<decimal length>\r\n` followed by exactly that many binary bytes |
++| Module to MCU | `+DATA:00,<decimal length>\r\n` followed by exactly that many binary bytes |
++
++There is no payload trailer. Zeroes, CR/LF, event-looking text, PPP escapes and KISS delimiters remain payload.
++The parser survives arbitrary read boundaries and publishes an envelope only after every payload byte arrives.
++It bounds control lines to 128 bytes and received payloads to 999 bytes, rejects zero and malformed lengths,
++and consumes/discards well-formed payloads on other channels. It never searches binary payloads for a new header.
++
++The outgoing payload limit is 20 bytes by default; a profile can select up to 508. These are software limits,
++not throughput measurements. Only one command is in flight. Its complete header and payload must be written
++before an `OK` releases the gate. The driver retains an unsent UART suffix and services receive traffic while
++waiting. The RX and TX queues each hold 1200 bytes; the UART ring holds 1024. Exhaustion faults the connection
++instead of silently overwriting data or splicing a reply.
++
++Legacy CPS reads are limited to 512 bytes on this transport and refused before sending a reply header when larger.
++The cable retains its existing limit. Fast CPS and debug replies fit the bounded queue; the client waits for each
++reply and uses one fast-CPS DATA request at a time. Wireless clients must use notification buffering, serialize
++writes, and avoid retries after uncertain delivery. Transport framing does not make a stock phone app compatible
++with the open-firmware CPS protocol.
++
++Legacy CPS allows a 200-millisecond quiet gap for requests without a length and a 2-second incomplete-request
++timeout while Bluetooth is selected. Both measure time since the last received bytes, so a long write can span
++many paced GATT packets. Cable restores its original 3-millisecond gap and 50-millisecond incomplete timeout.
++
++## Session teardown
++
++Disconnect, fault, module reset and port selection drop partial CPS/debug/KISS frames, queued output, PPP state,
++the network serial peer and queued gateway work. TFTP and fast-CPS commits already made durable finish locally;
++their completion must not send a stale response to a different peer. Network maintenance continues while a
++durable commit finishes after returning to the cable's serial mode. A fresh session never replays old bytes.
++
++## Validation
++
++`atmoduleTest` checks lifecycle, identity retry boundaries, arbitrary binary payloads, partitions, malformed
++headers, timeouts, queue exhaustion and accessory-event isolation. `moduleUartTest` exercises the actual backend's
++interrupt lifecycle, overflow and partial writes. `hostlinkBtTest` runs framed debug traffic, KISS and PPP through
++the actual dispatcher and checks teardown and fragmented MMDVM rejection. `uiFlowTestBt` opens the menu and checks
++selection, statuses and recovery. The CPS and TFTP tests cover their disconnect and read-limit behavior.
++The CPS tests also deliver a complete write in 20-byte fragments spaced 100 milliseconds apart, with idle ticks
++between fragments, and verify timeout and cable recovery.
++
++These are host tests. On hardware, verify startup, identity, Bluetooth read/write/verify, interruption and reconnect,
++Cable recovery and a reboot before relying on this port. Headset pairing, speaker audio, microphone audio and
++accessory PTT still require a separate validated audio/control implementation.
+diff --git a/docs/spec/hardware-dm36.md b/docs/spec/hardware-dm36.md
+index 7b320b7..dff9ee0 100644
+--- a/docs/spec/hardware-dm36.md
++++ b/docs/spec/hardware-dm36.md
+@@ -48,9 +48,23 @@ The top channel encoder uses PTB7 and PTB6, with two transitions per detent. The
+ 
+ The keypad shares pins with the display. The two side keys have their own active-low inputs. The board pin definitions give the matrix ordering and GPIO assignments. [Board pins](../../boards/dm36/pins.h)
+ 
+-## 6. Module power
+-
+-Firmware drives PTB16 low during board initialization to disable the fitted module. The board uses the programming cable for host traffic.
++## 6. Bluetooth module
++
++The ET25SE data transport uses UART3 at `0x14090000`, interrupt source `IRQ_UART3` (CPU vector 45), at
++115200 baud, 8N1. PTA13 is RX and PTA14 is TX; both two-bit selectors are cleared with
++`IO_DIPLEX0 &= ~(0xFu << 13)`. PTB16 is the module control line, low at boot and high after the startup delay.
++The implementation follows Joshua Fuller's historical [hardware description and measured BLE round trip](https://github.com/joshuafuller/RadioFoundry/blob/e905567042361f2a6c4196c46ae57240249a5494/docs/spec/hardware-dm36.md).
++Low PTB16 is not proof that the module supply or all its internal RF functions are off.
++
++`CONFIG_BT_MODULE_TRANSPORT` enables the driver. **Settings > Connections > Host port > Bluetooth** selects it
++for this power cycle; Cable is the default at every boot. The BLE data service is FFE1, notifications are FFE2,
++and host writes use FFE3. The observed module version was `ET25_BFDZ_V1004`; it does not send `OK` after its version
++reply. The client uses conservative 20-byte writes. See [the transport contract](bt-module-transport.md).
++
++The UART receive interrupt is disabled when the module control is inactive. A parser fault ends the session and
++requires explicit reselection. This port includes host tests, but a physical check of this combined firmware
++remains pending. The documented module commands alone do not establish headset pairing, analog microphone/speaker
++routing or PTT peer association, so headset audio and accessory PTT remain unimplemented.
+ 
+ ## 7. Display
+ 
+diff --git a/docs/user/24-bluetooth.md b/docs/user/24-bluetooth.md
+new file mode 100644
+index 0000000..c91b1f8
+--- /dev/null
++++ b/docs/user/24-bluetooth.md
+@@ -0,0 +1,24 @@
++<!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 The RadioFoundry Authors -->
++<!-- Copyright (c) 2026 lyra XE1POC -->
++
++# Bluetooth data connection
++
++On a radio with a supported Bluetooth module, open **Settings > Connections > Host port** and choose
++**Bluetooth**. **Bluetooth status** shows whether the module is starting, ready, connected or faulted.
++Select the radio in a compatible Bluetooth CPS client to read and write the codeplug.
++
++When finished, choose **Cable** to end wireless host access. Every power-up also starts on Cable.
++If the module reports Fault, choose Cable and then Bluetooth to retry. The programming cable remains the
++recovery connection and is required for installing firmware.
++
++The wireless host connection is an explicit opt-in: BLE pairing/authentication has not been established for
++the supported module, so nearby clients may access the exposed host protocols while it is selected.
++Use one client at a time. The client must support this firmware's codeplug protocol and the board's measured
++Bluetooth service; a factory phone app is not automatically compatible.
++
++This feature carries data. Headset audio, a headset microphone and accessory PTT are not enabled by it.
++MMDVM hotspot operation and firmware installation continue to use the cable.
++
++See the [transport specification](../spec/bt-module-transport.md) for framing, limits and validation,
++and the [radio reference](23-radios.md) for board-specific connections.
+diff --git a/docs/user/README.md b/docs/user/README.md
+index db34fa3..6250748 100644
+--- a/docs/user/README.md
++++ b/docs/user/README.md
+@@ -47,6 +47,7 @@ The chapters below name the command line tools as alternatives.
+ 22. [Glossary](22-glossary.md)
+ 23. [Radio reference](23-radios.md): keys, power levels, battery, power switch, display, install values, programming and
+     status of each radio
++24. [Bluetooth data connection](24-bluetooth.md): wireless CPS, connection status and cable recovery
+ 
+ ### Moving from the stock firmware
+ 
+diff --git a/drivers/bt/atmodule/atmodule.c b/drivers/bt/atmodule/atmodule.c
+new file mode 100644
+index 0000000..460687d
+--- /dev/null
++++ b/drivers/bt/atmodule/atmodule.c
+@@ -0,0 +1,340 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
++#include "atmodule.h"
++#include "debuglink/dlog.h"
++#include <stdio.h>
++#include <string.h>
++
++static bool active(const atmodule_t *s)
++{
++	return s->state != ATMODULE_DISABLED && s->state != ATMODULE_FAULT;
++}
++
++static void clear(atmodule_t *s)
++{
++	s->counts.drops += (uint32_t)(s->rx_len - s->rx_at + s->tx_len + s->payload_at);
++	s->rx_len = s->rx_at = s->tx_len = s->line_len = s->payload_len = s->payload_at = 0;
++	s->wire_len = s->wire_at = 0;
++	s->pending = s->version_seen = s->discard = false;
++	s->version[0] = 0;
++	s->generation++;
++	s->module->flush();
++}
++
++void atmodule_init(atmodule_t *s, const bt_module_t *module, uint32_t now)
++{
++	memset(s, 0, sizeof(*s));
++	s->module = module;
++	s->off_at = now;
++	module->enable(false);
++}
++
++void atmodule_disable(atmodule_t *s, uint32_t now)
++{
++	s->module->enable(false);
++	s->powered = false;
++	s->off_at = now;
++	clear(s);
++	s->state = ATMODULE_DISABLED;
++}
++
++void atmodule_fault(atmodule_t *s, uint32_t now)
++{
++	atmodule_disable(s, now);
++	s->state = ATMODULE_FAULT;
++}
++
++bool atmodule_enable(atmodule_t *s, uint32_t now)
++{
++	const atmodule_profile_t *p = s->module->profile;
++	if (active(s) || p == NULL || p->tx_limit == 0 || p->tx_limit > ATMODULE_TX_MAX ||
++	    p->ready_ms == 0 || p->command_ms == 0 || p->rx_ms == 0) {
++		return false;
++	}
++	if (!s->module->uart->start()) {
++		atmodule_fault(s, now);
++		return false;
++	}
++	clear(s);
++	s->errors = s->module->errors();
++	s->since = now;
++	s->state = ATMODULE_STARTING;
++	return true;
++}
++
++static void command(atmodule_t *s, uint32_t now)
++{
++	s->wire_at = 0;
++	s->pending = true;
++	s->command_at = now;
++}
++
++static void bad(atmodule_t *s, uint32_t now)
++{
++	s->counts.malformed++;
++	atmodule_fault(s, now);
++}
++
++static void line(atmodule_t *s, uint32_t now)
++{
++	char *l = s->line;
++	const atmodule_profile_t *p = s->module->profile;
++	if (strncmp(l, "+DATA", 5) == 0) {
++		size_t n = strlen(l);
++		if (n < 10 || n > 12 || strncmp(l, "+DATA:", 6) != 0 || l[8] != ',' ||
++		    l[6] < '0' || l[6] > '9' || l[7] < '0' || l[7] > '9') {
++			bad(s, now);
++			return;
++		}
++		size_t count = 0;
++		for (size_t i = 9; i < n; i++) {
++			if (l[i] < '0' || l[i] > '9') {
++				bad(s, now);
++				return;
++			}
++			count = count * 10u + (unsigned)(l[i] - '0');
++		}
++		if (count == 0 || count > ATMODULE_RX_MAX ||
++		    (s->state != ATMODULE_IDLE && s->state != ATMODULE_CONNECTED)) {
++			bad(s, now);
++			return;
++		}
++		s->discard = l[6] != '0' || l[7] != '0';
++		s->counts.wrong_channel += s->discard;
++		if (!s->discard) {
++			memmove(s->rx, s->rx + s->rx_at, s->rx_len - s->rx_at);
++			s->rx_len -= s->rx_at;
++			s->rx_at = 0;
++			if (count > ATMODULE_QUEUE - s->rx_len) {
++				s->counts.refused++;
++				atmodule_fault(s, now);
++				return;
++			}
++		}
++		s->payload_len = count;
++		s->payload_at = 0;
++	} else if (strcmp(l, "+READY") == 0) {
++		clear(s);
++		s->state = ATMODULE_IDENTIFYING;
++		s->since = now;
++		memcpy(s->wire, "AT+VER?\r\n", 9);
++		s->wire_len = 9;
++		command(s, now);
++	} else if (strncmp(l, "+VER:", 5) == 0 && s->state == ATMODULE_IDENTIFYING) {
++		size_t n = strlen(l + 5);
++		if (n == 0 || n > 20 || (p->version != NULL && strcmp(l + 5, p->version) != 0)) {
++			bad(s, now);
++			return;
++		}
++		memcpy(s->version, l + 5, n + 1);
++		s->version_seen = true;
++		// the reply answers the query: a module that sends no OK after it is identified too
++		if (s->wire_at == s->wire_len) {
++			s->pending = false;
++			s->wire_at = s->wire_len = 0;
++			s->state = ATMODULE_IDLE;
++		}
++	} else if (strcmp(l, "OK") == 0) {
++		if (s->pending && s->wire_at == s->wire_len) {
++			s->pending = false;
++			s->wire_at = s->wire_len = 0;
++			if (s->state == ATMODULE_IDENTIFYING && s->version_seen) {
++				s->state = ATMODULE_IDLE;
++			}
++		}
++	} else if (strncmp(l, "+DISC", 5) == 0) {
++		// A partially sent command cannot safely be followed by a fresh command.
++		if (s->pending) {
++			atmodule_fault(s, now);
++		} else if (s->state == ATMODULE_IDLE || s->state == ATMODULE_CONNECTED) {
++			clear(s);
++			s->state = ATMODULE_IDLE;
++		}
++	} else if (strncmp(l, "+CONN", 5) == 0 || strncmp(l, "+HOSTDEVICE", 11) == 0) {
++		const char *token = strchr(l, ',');
++		if (s->state == ATMODULE_IDLE && token != NULL && p->data_profile != NULL &&
++		    strcmp(token + 1, p->data_profile) == 0) {
++			s->state = ATMODULE_CONNECTED;
++		}
++	} else if (strncmp(l, "+PTTKEY:", 8) == 0 || strncmp(l, "+PTTBATT:", 9) == 0) {
++		s->counts.ptt++; // Accessory events never reach the host or any RF input path.
++	} else if (*l != 0) {
++		s->counts.unknown++;
++		dlog("bt ? %.40s", l);
++	}
++}
++
++void atmodule_feed(atmodule_t *s, const uint8_t *buf, size_t len, uint32_t now)
++{
++	if (active(s) && (s->line_len || s->payload_len) && now - s->last_rx >= s->module->profile->rx_ms) {
++		s->counts.timeouts++;
++		atmodule_fault(s, now);
++	}
++	for (size_t i = 0; i < len && active(s) && s->powered; i++) {
++		uint8_t b = buf[i];
++		s->last_rx = now;
++		if (s->payload_len != 0) {
++			if (!s->discard) {
++				s->rx[s->rx_len + s->payload_at] = b;
++			}
++			s->payload_at++;
++			if (s->payload_at == s->payload_len) {
++				if (!s->discard) {
++					// Until the data-profile token is measured, complete DATA starts the session.
++					if (s->module->profile->data_profile == NULL) {
++						s->state = ATMODULE_CONNECTED;
++					}
++					if (s->state != ATMODULE_CONNECTED || s->payload_len > ATMODULE_QUEUE - (s->rx_len - s->rx_at)) {
++						s->counts.refused++;
++						atmodule_fault(s, now);
++						return;
++					}
++
++					s->rx_len += s->payload_len;
++				}
++				s->payload_at = s->payload_len = 0;
++			}
++		} else if (b == '\n' && s->line_len && s->line[s->line_len - 1] == '\r') {
++			s->line[--s->line_len] = 0;
++			uint32_t gen = s->generation;
++			line(s, now);
++			s->line_len = 0;
++			if (s->generation != gen) {
++				return; // Discard the rest of this UART batch from the old session.
++			}
++		} else if (b == 0 || b == '\n' || s->line_len == 128 ||
++			   (s->line_len && s->line[s->line_len - 1] == '\r')) {
++			bad(s, now);
++		} else {
++			s->line[s->line_len++] = (char)b;
++		}
++	}
++}
++
++// UART line errors (and receive overruns) since the last look. A module powering up drives its line before it is
++// ready, so while it starts they are counted and skipped; afterwards one faults the session. True when faulted
++static bool line_errors(atmodule_t *s, uint32_t now)
++{
++	uint32_t errors = s->module->errors();
++	if (errors == s->errors) {
++		return false;
++	}
++	s->counts.overruns += errors - s->errors;
++	s->errors = errors;
++	if (s->state == ATMODULE_STARTING) {
++		return false;
++	}
++	atmodule_fault(s, now);
++	return true;
++}
++
++void atmodule_step(atmodule_t *s, uint32_t now)
++{
++	const bt_module_t *m = s->module;
++	// input not read here is discarded: unread UART bytes keep the stream's wait from sleeping, and the host task
++	// would spin until the watchdog restarts the radio
++	if (!active(s)) {
++		if (m != NULL) {
++			m->flush();
++		}
++		return;
++	}
++	const atmodule_profile_t *p = m->profile;
++	if (!s->powered) {
++		if (now - s->since < m->startup_ms || now - s->off_at < m->off_ms) {
++			m->flush();
++			return;
++		}
++		m->flush();
++		s->errors = m->errors();
++		m->enable(true);
++		s->powered = true;
++		s->since = now;
++	}
++	if (line_errors(s, now)) {
++		return;
++	}
++	if (((s->line_len || s->payload_len) && now - s->last_rx >= p->rx_ms) ||
++	    (s->pending && now - s->command_at >= p->command_ms) ||
++	    (s->state == ATMODULE_STARTING && now - s->since >= p->ready_ms) ||
++	    (s->state == ATMODULE_IDENTIFYING && now - s->since >= p->command_ms)) {
++		s->counts.timeouts++;
++		atmodule_fault(s, now);
++		return;
++	}
++	uint8_t buf[64] = { 0 };	// zeroed: the log shows eight bytes even of a shorter read
++	// Bound each service pass even if an untrusted peer never stops sending.
++	for (unsigned i = 0; i < 32 && active(s); i++) {
++		size_t n = m->uart->read(buf, sizeof(buf));
++		if (line_errors(s, now)) {
++			return;
++		}
++		if (n) {	// the first bytes of each read while the module starts, for the bring-up log
++			if (s->state == ATMODULE_STARTING || s->state == ATMODULE_IDENTIFYING) {
++				dlog("bt rx %u B: %02x %02x %02x %02x %02x %02x %02x %02x", (unsigned)n, buf[0], buf[1], buf[2], buf[3],
++				     buf[4], buf[5], buf[6], buf[7]);
++			}
++		}
++		if (!n) {
++			break;
++		}
++		uint32_t gen = s->generation;
++		atmodule_feed(s, buf, n, now);
++		if (gen != s->generation) {
++			break;
++		}
++	}
++	if (!active(s)) {
++		return;
++	}
++	// Consume a queued version reply before retrying the read-only query. Resetting wire_at first could discard
++	// a valid reply arriving exactly at the retry interval. DATA commands are never retried.
++	if (s->state == ATMODULE_IDENTIFYING && s->pending && s->wire_at == s->wire_len && now - s->command_at >= 500u) {
++		command(s, now);
++	}
++	if (!s->pending && s->state == ATMODULE_CONNECTED && s->tx_len) {
++		size_t n = s->tx_len < p->tx_limit ? s->tx_len : p->tx_limit;
++		int h = snprintf((char *)s->wire, sizeof(s->wire), "AT+DATA=00,%u\r\n", (unsigned)n);
++		memcpy(s->wire + h, s->tx, n);
++		s->wire_len = (size_t)h + n;
++		memmove(s->tx, s->tx + n, s->tx_len - n);
++		s->tx_len -= n;
++		command(s, now);
++	}
++	if (s->pending && s->wire_at < s->wire_len) {
++		s->wire_at += m->uart->write(s->wire + s->wire_at, s->wire_len - s->wire_at);
++		if (s->state == ATMODULE_IDENTIFYING && s->wire_at == s->wire_len) {
++			dlog("bt tx %u B: %.9s", (unsigned)s->wire_len, (const char *)s->wire);
++		}
++	}
++}
++
++size_t atmodule_read(atmodule_t *s, uint8_t *buf, size_t max)
++{
++	if (s->state != ATMODULE_CONNECTED) {
++		return 0;
++	}
++	size_t n = s->rx_len - s->rx_at;
++	if (n > max) {
++		n = max;
++	}
++	memcpy(buf, s->rx + s->rx_at, n);
++	s->rx_at += n;
++	return n;
++}
++
++size_t atmodule_write(atmodule_t *s, const uint8_t *buf, size_t len)
++{
++	if (s->state != ATMODULE_CONNECTED) {
++		return 0;
++	}
++	size_t n = ATMODULE_QUEUE - s->tx_len;
++	if (n > len) {
++		n = len;
++	}
++	s->counts.refused += n != len;
++	memcpy(s->tx + s->tx_len, buf, n);
++	s->tx_len += n;
++	return n;
++}
+diff --git a/drivers/bt/atmodule/atmodule.h b/drivers/bt/atmodule/atmodule.h
+new file mode 100644
+index 0000000..f38735e
+--- /dev/null
++++ b/drivers/bt/atmodule/atmodule.h
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
++#ifndef RFOUNDRY_ATMODULE_H
++#define RFOUNDRY_ATMODULE_H
++#include "hal_stream.h"
++
++#define ATMODULE_RX_MAX 999u
++#define ATMODULE_TX_MAX 508u
++#define ATMODULE_QUEUE 1200u
++
++typedef struct {
++	const char *version; // NULL accepts a nonempty identity for unqualified bench use
++	const char *data_profile; // NULL: a complete channel-00 DATA envelope starts the session
++	uint16_t tx_limit; // 1..508; use 20 until measured
++	uint32_t ready_ms, command_ms, rx_ms;
++} atmodule_profile_t;
++
++typedef struct bt_module {
++	const hal_stream_t *uart;
++	void (*enable)(bool on);
++	void (*flush)(void);
++	uint32_t (*errors)(void); // cumulative UART overruns and line errors
++	const atmodule_profile_t *profile;
++	uint32_t startup_ms, off_ms;
++} bt_module_t;
++
++typedef enum {
++	ATMODULE_DISABLED, ATMODULE_STARTING, ATMODULE_IDENTIFYING,
++	ATMODULE_IDLE, ATMODULE_CONNECTED, ATMODULE_FAULT
++} atmodule_state_t;
++
++typedef struct {
++	uint32_t malformed, timeouts, unknown, wrong_channel, overruns, refused, drops, ptt;
++} atmodule_counts_t;
++
++typedef struct {
++	const bt_module_t *module;
++	atmodule_state_t state;
++	atmodule_counts_t counts;
++	uint32_t since, last_rx, command_at, errors, off_at, generation;
++	bool powered, pending, version_seen, discard;
++	char version[21], line[129];
++	size_t line_len, payload_len, payload_at;
++	uint8_t rx[ATMODULE_QUEUE], tx[ATMODULE_QUEUE];
++	size_t rx_len, rx_at, tx_len;
++	uint8_t wire[ATMODULE_TX_MAX + 16];
++	size_t wire_len, wire_at;
++} atmodule_t;
++
++void atmodule_init(atmodule_t *s, const bt_module_t *module, uint32_t now);
++bool atmodule_enable(atmodule_t *s, uint32_t now);
++void atmodule_disable(atmodule_t *s, uint32_t now);
++void atmodule_fault(atmodule_t *s, uint32_t now);
++void atmodule_feed(atmodule_t *s, const uint8_t *buf, size_t len, uint32_t now);
++void atmodule_step(atmodule_t *s, uint32_t now);
++size_t atmodule_read(atmodule_t *s, uint8_t *buf, size_t max);
++size_t atmodule_write(atmodule_t *s, const uint8_t *buf, size_t len);
++
++// Single host-task adapter. Bind before start; end_session must reset host protocol and queued gateway state.
++// The host task owns selection, teardown and all calls into this adapter.
++void atmodule_stream_bind(const bt_module_t *module, uint32_t (*clock_ms)(void), void (*end_session)(void));
++bool atmodule_stream_drained(void);
++atmodule_state_t atmodule_stream_state(void); // atomic status snapshot; does not drive the UART
++extern const hal_stream_t atmodule_stream;
++#endif
+diff --git a/drivers/bt/atmodule/atmodule_stream.c b/drivers/bt/atmodule/atmodule_stream.c
+new file mode 100644
+index 0000000..3de54fc
+--- /dev/null
++++ b/drivers/bt/atmodule/atmodule_stream.c
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
++#include "atmodule.h"
++#include "debuglink/dlog.h"
++
++static atmodule_t state;
++static uint32_t (*clock_ms)(void);
++static void (*end_session)(void);
++static bool bound;
++static volatile atmodule_state_t reported_state = ATMODULE_DISABLED;
++
++void atmodule_stream_bind(const bt_module_t *module, uint32_t (*clock)(void), void (*end)(void))
++{
++	if (bound) {
++		atmodule_disable(&state, clock_ms());
++		end_session();
++	}
++	bound = module != NULL && clock != NULL && end != NULL;
++	clock_ms = clock;
++	end_session = end;
++	if (bound) {
++		atmodule_init(&state, module, clock_ms());
++	}
++	reported_state = ATMODULE_DISABLED;
++}
++
++static void service(void)
++{
++	if (bound) {
++		uint32_t gen = state.generation;
++		atmodule_state_t was = state.state;
++		atmodule_step(&state, clock_ms());
++		reported_state = state.state;
++		if (was != state.state) {	// the module's bring-up is read back from the log after a switch to the cable
++			dlog("bt %d>%d ver '%s' to %lu bad %lu unk %lu line %lu",
++			     (int)was, (int)state.state, state.version, (unsigned long)state.counts.timeouts,
++			     (unsigned long)state.counts.malformed, (unsigned long)state.counts.unknown,
++			     (unsigned long)state.counts.overruns);
++		}
++		if (gen != state.generation) {
++			end_session();
++		}
++	}
++}
++
++bool atmodule_stream_drained(void)
++{
++	return !bound || (state.tx_len == 0 && !state.pending);
++}
++
++atmodule_state_t atmodule_stream_state(void)
++{
++	return reported_state;
++}
++
++static bool start(void)
++{
++	bool result = bound && atmodule_enable(&state, clock_ms());
++	reported_state = bound ? state.state : ATMODULE_DISABLED;
++	return result;
++}
++
++static bool connected(void)
++{
++	return bound && state.state == ATMODULE_CONNECTED;
++}
++
++static size_t read_bytes(uint8_t *buf, size_t max)
++{
++	return bound ? atmodule_read(&state, buf, max) : 0;
++}
++
++static size_t write_bytes(const uint8_t *buf, size_t len)
++{
++	if (!bound) {
++		return 0;
++	}
++	size_t n = atmodule_write(&state, buf, len);
++	if (n != len && state.state == ATMODULE_CONNECTED) {
++		// Existing host producers may ignore short writes: terminate rather than splice their stream.
++		atmodule_fault(&state, clock_ms());
++		reported_state = state.state;
++		end_session();
++	}
++	return n;
++}
++
++static bool wait_rx(uint32_t timeout_ms)
++{
++	service();
++	if (bound && state.rx_len == state.rx_at) {
++		// The UART owns scheduling; protocol deadlines are checked at least every 5 ms.
++		state.module->uart->wait_rx(timeout_ms < 5 ? timeout_ms : 5);
++		service();
++	}
++	return connected() && state.rx_len != state.rx_at;
++}
++
++const hal_stream_t atmodule_stream = {
++	.start = start, .connected = connected, .read = read_bytes, .write = write_bytes, .wait_rx = wait_rx,
++};
+diff --git a/hal/board.h b/hal/board.h
+index a6909de..6ab1fa6 100644
+--- a/hal/board.h
++++ b/hal/board.h
+@@ -28,6 +28,8 @@
+ #include "hal_rx2.h"
+ #include "hal_hwopt.h"
+ 
++struct bt_module;
++
+ typedef struct {
+ 	uint32_t lo_hz;
+ 	uint32_t hi_hz;
+@@ -52,6 +54,7 @@ enum {
+ 	// talk permit then plays before the first burst: DMR voice keys after a short hold in which the radio still
+ 	// receives and the tone sounds (dmr_call_config_t.permit_hold_ms)
+ 	CAP_BEEP_NOT_ON_AIR = 1u << 8,
++	CAP_BT_DATA = 1u << 10,	// optional module-backed host stream; no headset/audio capability implied
+ };
+ 
+ // One band's power level names, where a board's levels give different powers per band (board_t.power_bands)
+@@ -112,6 +115,7 @@ typedef struct {
+ 	const hal_vocoder_t *vocoder;
+ 	uint8_t *dmr_replay;		// optional volatile AMBE replay buffer, never exposed by the debug link
+ 	const hal_stream_t *host_port;	// the link to a host computer (MMDVM hotspot, CPS); NULL if none
++	const struct bt_module *bt_module; // optional AT-command module; explicit host-port selection enables it
+ 	// Optional: line i of a board diagnostics page (raw readings for bench checks); false past the last line
+ 	bool (*diag_line)(uint8_t i, char *buf, uint8_t len);
+ 	// Optional: zero the counters behind diag_line (the debug link's RESET_COUNTERS)
+diff --git a/platform/hrc7000/uart_module.c b/platform/hrc7000/uart_module.c
+new file mode 100644
+index 0000000..53c4b18
+--- /dev/null
++++ b/platform/hrc7000/uart_module.c
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
++#include "config.h"
++#if CONFIG_BT_MODULE_TRANSPORT
++#include "platform.h"
++#include "uart_module.h"
++#include "FreeRTOS.h"
++#include "task.h"
++
++#define RING_SIZE 1024u // one maximum envelope (1014 bytes); overrun faults the session
++static uint8_t ring[RING_SIZE];
++static volatile uint32_t head, tail, errors;
++static uint32_t uart_base, uart_baud;
++static unsigned uart_irq;
++static bool started, listening;
++
++void hrc_module_uart_configure(uint32_t base, unsigned irq, uint32_t baud)
++{
++	uart_base = base;
++	uart_irq = irq;
++	uart_baud = baud;
++}
++
++static void receive(uint8_t b, bool flagged)
++{
++	uint32_t next = (head + 1u) & (RING_SIZE - 1u);
++	if (flagged || next == tail) {
++		errors++;
++	} else {
++		ring[head] = b;
++		head = next;
++	}
++}
++
++static void interrupt(void)
++{
++	(void)hrc_uart_rx_isr(uart_base, receive);
++}
++
++void hrc_module_uart_flush(void)
++{
++	if (started) {
++		hrc_irq_enable(uart_irq, false);
++		head = tail = 0;
++		hrc_uart_rx_clear(uart_base);
++		hrc_irq_enable(uart_irq, listening);
++	}
++}
++
++void hrc_module_uart_listen(bool on)
++{
++	if (started) {
++		hrc_irq_enable(uart_irq, false);
++		hrc_uart_rx_irq(uart_base, false);
++		listening = on;
++		head = tail = 0;
++		hrc_uart_rx_clear(uart_base);
++		hrc_uart_rx_irq(uart_base, on);
++		hrc_irq_enable(uart_irq, on);
++	}
++}
++
++uint32_t hrc_module_uart_errors(void)
++{
++	return errors;
++}
++
++static bool start(void)
++{
++	if (!uart_base) {
++		return false;
++	}
++	if (!started) {
++		hrc_uart_setup(uart_base, uart_baud);
++		hrc_irq_register(uart_irq, interrupt);
++		started = true;
++	}
++	hrc_module_uart_flush();
++	return true;
++}
++
++static bool connected(void)
++{
++	return started;
++}
++
++static size_t read_bytes(uint8_t *buf, size_t max)
++{
++	size_t n = 0;
++	while (n < max && tail != head) {
++		buf[n++] = ring[tail];
++		tail = (tail + 1u) & (RING_SIZE - 1u);
++	}
++	return n;
++}
++
++static size_t write_bytes(const uint8_t *buf, size_t len)
++{
++	size_t n = 0;
++	while (listening && n < len && hrc_uart_try_tx(uart_base, buf[n])) {
++		n++;
++	}
++	return n;
++}
++
++static bool wait_rx(uint32_t timeout_ms)
++{
++	if (head == tail && timeout_ms) {
++		vTaskDelay(pdMS_TO_TICKS(timeout_ms));
++	}
++	return head != tail;
++}
++
++const hal_stream_t hrc_module_uart_stream = {
++	.start = start, .connected = connected, .read = read_bytes, .write = write_bytes, .wait_rx = wait_rx,
++};
++#endif
+diff --git a/platform/hrc7000/uart_module.h b/platform/hrc7000/uart_module.h
+new file mode 100644
+index 0000000..dcfbeb9
+--- /dev/null
++++ b/platform/hrc7000/uart_module.h
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++#ifndef HRC_UART_MODULE_H
++#define HRC_UART_MODULE_H
++#include "hal_stream.h"
++// Configure before stream.start(), from the host task, while the module is off.
++void hrc_module_uart_configure(uint32_t base, unsigned irq, uint32_t baud);
++// Keep a disabled module's RX line from generating interrupts while it is held low.
++void hrc_module_uart_listen(bool on);
++void hrc_module_uart_flush(void);
++uint32_t hrc_module_uart_errors(void);
++extern const hal_stream_t hrc_module_uart_stream;
++#endif
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 7150490..ef3ad0a 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -36,6 +36,21 @@ TESTS   := dmrFecTest sfrTest dmrDataTest dmrDataServiceTest hotspotDataTest hot
+ 
+ all: run
+ 
++# Bounded Bluetooth byte transport and the dedicated module UART lifecycle.
++ATMODULE_SRC := $(ROOT)/drivers/bt/atmodule/atmodule.c $(ROOT)/drivers/bt/atmodule/atmodule_stream.c
++TESTS += atmoduleTest moduleUartTest hostlinkBtTest uiFlowTestBt
++atmoduleTest: atmoduleTest.c $(ATMODULE_SRC) $(ROOT)/drivers/bt/atmodule/atmodule.h fuzz.h
++	$(CC) $(CFLAGS) -Werror -I$(ROOT)/hal -o $@ atmoduleTest.c $(ATMODULE_SRC)
++moduleUartTest: moduleUartTest.c $(ROOT)/platform/hrc7000/uart_module.c
++	$(CC) $(CFLAGS) -Werror -I$(ROOT)/hal -Istubs/hostlink_rtos -DCONFIG_BT_MODULE_TRANSPORT=1 -o $@ moduleUartTest.c
++run: run-bluetooth
++run-bluetooth: atmoduleTest moduleUartTest hostlinkBtTest uiFlowTestBt
++	./atmoduleTest
++	./moduleUartTest
++	./hostlinkBtTest
++	./uiFlowTestBt
++.PHONY: run-bluetooth
++
+ dmrFecTest: dmrFecTest.c $(CORE)/dmr/fec/dmrFec.c $(CORE)/dmr/fec/dmrFec.h
+ 	$(CC) $(CFLAGS) -o $@ dmrFecTest.c $(CORE)/dmr/fec/dmrFec.c
+ 
+@@ -2145,3 +2160,15 @@ run: run-hrc-pcm
+ run-hrc-pcm: hrc7000PcmTest
+ 	./hrc7000PcmTest
+ .PHONY: run-hrc-pcm
++
++HLBT := hostlinkBtTest.c $(ATMODULE_SRC) $(CORE)/debuglink/dl_frame.c $(CORE)/aprs/kiss.c $(CORE)/net/ppp.c
++hostlinkBtTest: $(HLBT) $(CORE)/hostlink/hostlink.c
++	$(CC) $(CFLAGS) -Werror -I$(ROOT)/hal -Istubs/hostlink_rtos \
++		-DCONFIG_BT_MODULE_TRANSPORT=1 -DCONFIG_HOTSPOT=0 -DCONFIG_DEBUGLINK=0 -DCONFIG_STUB_ENTRY=0 \
++		-DCONFIG_CPS_FAST=0 -DCONFIG_DMR_IP_GATEWAY=1 -DCONFIG_MDNS=0 -DCONFIG_TFTP=0 -DCONFIG_NET_USRP=0 -DCONFIG_NET_TCP=0 \
++		-DCONFIG_NET_PPP=1 -DCONFIG_SNMP=0 -DCONFIG_APRS=0 -DCONFIG_WATCHDOG=0 -DCONFIG_USB_NETWORK=0 \
++		-o $@ $(HLBT)
++uiFlowTestBt: uiFlowTest.c $(UIDEPS)
++	$(CC) $(UIFLAGS) -DCONFIG_BT_MODULE_TRANSPORT=1 -o $@ uiFlowTest.c $(UIAPP) -lz -lm
++uiSimBt: uiSim.c $(UIDEPS)
++	$(CC) $(UIFLAGS) -DCONFIG_BT_MODULE_TRANSPORT=1 -o $@ uiSim.c $(UIAPP) -lz -lm
+diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
+new file mode 100644
+index 0000000..a10cfce
+--- /dev/null
++++ b/tests/host/atmoduleTest.c
+@@ -0,0 +1,280 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
++#include "bt/atmodule/atmodule.h"
++#include "fuzz.h"
++#include <assert.h>
++#include <stdio.h>
++
++#ifndef dlog	// the driver logs through dlog() when the debug link is built
++void dlog(const char *fmt, ...)
++{
++	(void)fmt;
++}
++#endif
++
++static atmodule_t s;
++static bool power, read_error;
++static uint8_t output[8192], input[4096];
++static size_t out_len, in_len, in_at, write_limit;
++static uint32_t now, errors, ends;
++static unsigned cases;
++static bool start(void) { return true; }
++static bool connected(void) { return true; }
++static void enable(bool on) { power = on; }
++static void flush(void) { in_len = in_at = 0; }
++static uint32_t error_count(void) { return errors; }
++static uint32_t clock_ms(void) { return now; }
++static void end_session(void) { ends++; }
++static size_t rd(uint8_t *b, size_t n)
++{
++	if (n > in_len - in_at) n = in_len - in_at;
++	memcpy(b, input + in_at, n);
++	in_at += n;
++	if (read_error) errors++;
++	return n;
++}
++static size_t wr(const uint8_t *b, size_t n)
++{
++	if (n > write_limit) n = write_limit;
++	assert(n <= sizeof(output) - out_len);
++	memcpy(output + out_len, b, n);
++	out_len += n;
++	return n;
++}
++static bool wait_rx(uint32_t ms) { now += ms; return in_at != in_len; }
++static const hal_stream_t uart = { start, connected, rd, wait_rx, wr, NULL };
++static atmodule_profile_t profile;
++static bt_module_t module = { &uart, enable, flush, error_count, &profile, 10, 20 };
++static void feed(const char *v) { atmodule_feed(&s, (const uint8_t *)v, strlen(v), now); }
++static void tick(uint32_t ms) { now += ms; atmodule_step(&s, now); }
++static void init(void)
++{
++	profile = (atmodule_profile_t){ "test", NULL, 20, 5000, 2000, 500 };
++	out_len = in_len = in_at = errors = ends = now = 0;
++	write_limit = sizeof(output);
++	read_error = false;
++	atmodule_init(&s, &module, now);
++	assert(!power);
++	assert(atmodule_enable(&s, now));
++	tick(19); assert(!power);
++	tick(1); assert(power);
++}
++static void identify(void)
++{
++	feed("+READY\r\n");
++	assert(s.state == ATMODULE_IDENTIFYING);
++	tick(0);
++	assert(out_len == 9 && memcmp(output, "AT+VER?\r\n", 9) == 0);
++	feed("+VER:test\r\n");
++	assert(s.state == ATMODULE_IDLE);
++	feed("OK\r\n");	// a module that also sends OK: ignored once the reply answered the query
++	assert(s.state == ATMODULE_IDLE);
++	out_len = 0;
++}
++static void setup(void) { init(); identify(); }
++static size_t envelope(uint8_t *dst, const uint8_t *payload, size_t n)
++{
++	int h = sprintf((char *)dst, "+DATA:00,%u\r\n", (unsigned)n);
++	memcpy(dst + h, payload, n);
++	return (size_t)h + n;
++}
++static void connect_data(void)
++{
++	uint8_t b;
++	feed("+DATA:00,1\r\nx");
++	assert(s.state == ATMODULE_CONNECTED);
++	assert(atmodule_read(&s, &b, 1) == 1 && b == 'x');
++}
++static void lifecycle(void)
++{
++	init(); tick(4999); assert(s.state == ATMODULE_STARTING);
++	tick(1); assert(s.state == ATMODULE_FAULT && !power); cases++;
++	init(); feed("+READY\r\n"); tick(2000); assert(s.state == ATMODULE_FAULT); cases++;
++	init(); feed("+READY\r\n"); tick(0); feed("OK\r\n");
++	assert(s.state == ATMODULE_IDENTIFYING); feed("+VER:test\r\n");
++	assert(s.state == ATMODULE_IDLE); cases++;
++	// a module that answers the query with +VER and no OK is identified by the reply alone
++	init(); feed("+READY\r\n"); tick(0); feed("+VER:test\r\n");
++	assert(s.state == ATMODULE_IDLE && !s.pending); cases++;
++	init(); feed("+READY\r\n"); tick(0); feed("+VER:other\r\n");
++	assert(s.state == ATMODULE_FAULT); cases++;
++	setup(); feed("+CONN:peer,AG\r\n+HOSTDEVICE:peer,AG\r\n");
++	assert(s.state == ATMODULE_IDLE);
++	profile.data_profile = "DATA";
++	feed("+CONN:peer,DATAx\r\n"); assert(s.state == ATMODULE_IDLE);
++	feed("+HOSTDEVICE:peer,DATA\r\n"); assert(s.state == ATMODULE_CONNECTED);
++	feed("+DISC:any\r\n"); assert(s.state == ATMODULE_IDLE); cases++;
++	profile.data_profile = NULL;
++	connect_data(); feed("+PTTKEY:1\r\n+PTTKEY:0\r\n+PTTKEY:3\r\n+PTTKEY:6\r\n+PTTBATT:100\r\n");
++	assert(s.counts.ptt == 5 && s.rx_len == s.rx_at && s.tx_len == 0 && out_len == 0); cases++;
++	feed("+READY\r\n"); assert(s.state == ATMODULE_IDENTIFYING && s.rx_len == 0);
++	tick(0); feed("OK\r\n+VER:test\r\n"); assert(s.state == ATMODULE_IDLE); cases++;
++	atmodule_disable(&s, now); assert(!power && s.state == ATMODULE_DISABLED);
++	assert(atmodule_enable(&s, now)); tick(19); assert(!power); tick(1); assert(power); cases++;
++	atmodule_disable(&s, now); profile.tx_limit = 509; assert(!atmodule_enable(&s, now));
++	profile.tx_limit = 0; assert(!atmodule_enable(&s, now)); cases++;
++}
++static void partitions(void)
++{
++	uint8_t payload[999], frame[1024], got[1200];
++	for (unsigned i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)i;
++	memcpy(payload + 256, "+DISC\r\n+READY\r\n+PTTKEY:1\r\nOK\r\n+DATA:00,1\r\n", 42);
++	const unsigned lengths[] = {1,20,244,508,999};
++	for (unsigned l = 0; l < sizeof(lengths)/sizeof(lengths[0]); l++) {
++		size_t n = lengths[l], wire = envelope(frame, payload, n);
++		for (size_t cut = 0; cut <= wire; cut++) {
++			setup();
++			atmodule_feed(&s, frame, cut, now);
++			if (cut < wire) assert(s.rx_len == 0);
++			atmodule_feed(&s, frame + cut, wire - cut, now);
++			assert(atmodule_read(&s, got, sizeof(got)) == n);
++			assert(memcmp(got, payload, n) == 0 && s.counts.ptt == 0);
++			cases++;
++		}
++	}
++	setup(); size_t wire = envelope(frame, payload, sizeof(payload));
++	for (size_t i = 0; i < wire; i++) atmodule_feed(&s, frame+i, 1, now);
++	assert(atmodule_read(&s, got, sizeof(got)) == sizeof(payload));
++	assert(memcmp(got, payload, sizeof(payload)) == 0); cases++;
++	setup(); feed("\r\n+DATA:01,3\r\nxyz+DATA:00,1\r\nx+DATA:00,1\r\ny");
++	assert(atmodule_read(&s, got, sizeof(got)) == 2 && memcmp(got,"xy",2) == 0);
++	assert(s.counts.wrong_channel == 1); cases++;
++}
++static void invalid(void)
++{
++	const char *bad[] = { "+DATA:00,0\r\n", "+DATA:00,1000\r\n", "+DATA:00,999999999999999999999999\r\n",
++		"+DATA:00,\r\n", "+DATA:00,-1\r\n", "+DATA:00,1x\r\n", "+DATA:00;1\r\n", "+DATA:0,1\r\n",
++		"+DATA:aa,1\r\n", "+DATA:00,1\nx", "+DATA:00,1\rx", "+DATAfoo\r\n" };
++	for (unsigned i=0; i<sizeof(bad)/sizeof(bad[0]); i++) {
++		setup(); feed(bad[i]); assert(s.state == ATMODULE_FAULT && !power); cases++;
++	}
++	setup(); uint8_t b[129]; memset(b, 'a', sizeof(b));
++	atmodule_feed(&s, b, sizeof(b), now); assert(s.state == ATMODULE_FAULT); cases++;
++	for (unsigned gap=499; gap<=501; gap++) {
++		setup(); feed("+DAT"); tick(gap);
++		assert((s.state == ATMODULE_FAULT) == (gap >= 500)); cases++;
++	}
++	setup(); feed("+DATA:00,20\r\na+DISC\r\n");
++	assert(s.state == ATMODULE_IDLE && s.rx_len == 0);
++	tick(500); assert(s.state == ATMODULE_FAULT && s.rx_len == 0); cases++;
++	// A disconnect at every incomplete frame position cannot leak a partial payload.
++	const char *frame = "+DATA:00,20\r\nabcdefghijklmnopqrst";
++	for (size_t cut=1; cut<strlen(frame); cut++) {
++		setup(); atmodule_feed(&s, (const uint8_t *)frame, cut, now);
++		atmodule_disable(&s, now);
++		assert(s.rx_len == 0 && s.tx_len == 0 && !power); cases++;
++	}
++	setup(); errors++; tick(0); assert(s.state == ATMODULE_FAULT && s.counts.overruns == 1); cases++;
++	setup(); memcpy(input, "+DATA:00,1\r\nx", 13); in_len = 13; read_error = true;
++	tick(0); assert(s.state == ATMODULE_FAULT && s.rx_len == 0); cases++;
++	setup(); feed("+DATA:00,2\r\nx"); now += 500; feed("y"); assert(s.state == ATMODULE_FAULT); cases++;
++}
++static void transmit(void)
++{
++	uint8_t payload[ATMODULE_QUEUE+1]; memset(payload, 0xA5, sizeof(payload));
++	setup(); connect_data(); write_limit = 1;
++	assert(atmodule_write(&s, payload, 41) == 41);
++	for (unsigned i=0; i<35; i++) tick(1);
++	assert(out_len == 35 && memcmp(output,"AT+DATA=00,20\r\n",15) == 0);
++	assert(memcmp(output+15,payload,20) == 0);
++	for (unsigned i=0; i<50; i++) tick(1);
++	assert(out_len == 35); feed("OK\r\n");
++	for (unsigned i=0; i<35; i++) tick(1);
++	assert(out_len == 70); feed("OK\r\n");
++	for (unsigned i=0; i<15; i++) tick(1);
++	assert(out_len == 85 && memcmp(output+70,"AT+DATA=00,1\r\n",14) == 0);
++	feed("OK\r\n"); assert(!s.pending); cases++;
++	setup(); connect_data(); assert(atmodule_write(&s,payload,sizeof(payload)) == ATMODULE_QUEUE);
++	assert(atmodule_write(&s,payload,1) == 0); cases++;
++	tick(0); size_t sent=out_len; tick(1999); assert(out_len==sent && s.state==ATMODULE_CONNECTED);
++	tick(1); assert(s.state==ATMODULE_FAULT && s.tx_len==0); cases++;
++	setup(); connect_data(); write_limit=0; atmodule_write(&s,payload,1); tick(0);
++	feed("OK\r\n"); assert(s.pending); tick(2000); assert(s.state==ATMODULE_FAULT); cases++;
++	setup(); connect_data(); profile.tx_limit=508; atmodule_write(&s,payload,508); tick(0);
++	assert(out_len==524 && memcmp(output,"AT+DATA=00,508\r\n",16)==0); cases++;
++	feed("+DISC\r\n"); assert(s.state==ATMODULE_FAULT && s.tx_len==0); cases++;
++	setup(); connect_data(); atmodule_write(&s,payload,1); feed("+DISC\r\n");
++	assert(s.state==ATMODULE_IDLE && s.tx_len==0); connect_data(); tick(0); assert(out_len==0); cases++;
++	feed("+DISC\r\n+DATA:00,1\r\nz"); assert(s.state==ATMODULE_IDLE && s.rx_len==0); cases++;
++	setup(); uint8_t frame[1024]; size_t n=envelope(frame,payload,999);
++	atmodule_feed(&s,frame,n,now); atmodule_feed(&s,frame,n,now);
++	assert(s.state==ATMODULE_FAULT && s.rx_len==0); cases++;
++}
++static void properties(void)
++{
++	fuzz_t f; fuzz_init(&f, 0xB700);
++	uint8_t payload[999], frame[1024], got[999];
++	long rounds=fuzz_iters(1000);
++	for (long r=0; r<rounds; r++) {
++		setup(); size_t n=1+fuzz_below(&f,999);
++		for (size_t i=0;i<n;i++) payload[i]=(uint8_t)fuzz_next(&f);
++		size_t len=envelope(frame,payload,n);
++		for (size_t at=0;at<len;) {
++			size_t chunk=1+fuzz_below(&f,31); if(chunk>len-at) chunk=len-at;
++			atmodule_feed(&s,frame+at,chunk,now); at+=chunk; now+=fuzz_below(&f,3);
++		}
++		assert(atmodule_read(&s,got,sizeof(got))==n && memcmp(payload,got,n)==0);
++		cases++;
++	}
++	printf("atmodule: %ld seeded byte-preservation/partition properties\n", rounds);
++}
++static void adapter(void)
++{
++	init(); atmodule_disable(&s, now);
++	atmodule_stream_bind(&module, clock_ms, end_session);
++	assert(atmodule_stream_state() == ATMODULE_DISABLED);
++	assert(atmodule_stream.start()); now+=20; atmodule_stream.wait_rx(0);
++	assert(atmodule_stream_state() == ATMODULE_STARTING);
++	memcpy(input,"+READY\r\n",8); in_len=8; in_at=0; atmodule_stream.wait_rx(0);
++	assert(out_len==9 && ends==1);
++	assert(atmodule_stream_state() == ATMODULE_IDENTIFYING);
++	const char *reply="+VER:test\r\nOK\r\n+DATA:00,1\r\nx";
++	memcpy(input,reply,strlen(reply)); in_len=strlen(reply); in_at=0;
++	assert(atmodule_stream.wait_rx(0) && atmodule_stream.connected());
++	assert(atmodule_stream_state() == ATMODULE_CONNECTED);
++	uint8_t b; assert(atmodule_stream.read(&b,1)==1 && b=='x');
++	assert(atmodule_stream.write(&b,1)==1);
++	memcpy(input,"+DISC\r\n",7); in_len=7; in_at=0;
++	atmodule_stream.wait_rx(0); assert(!atmodule_stream.connected() && ends==2);
++	atmodule_stream_bind(NULL,NULL,NULL); assert(!power && !atmodule_stream.start()); cases++;
++	assert(atmodule_stream_state() == ATMODULE_DISABLED);
++}
++// A driver that isn't reading (faulted, or waiting out its power-up delay) still drains the UART: unread bytes keep
++// the UART's wait from sleeping, and the host task spun until the watchdog restarted the radio
++static void drains_when_idle(void)
++{
++	init();
++	atmodule_fault(&s, now);
++	in_len = 100; in_at = 0;
++	tick(1); assert(in_at == in_len); cases++;
++	atmodule_init(&s, &module, now);
++	assert(atmodule_enable(&s, now));
++	in_len = 100; in_at = 0;
++	tick(1); assert(!power && in_at == in_len); cases++;
++	// line errors while the module powers up are counted, not a fault
++	init(); assert(s.state == ATMODULE_STARTING);
++	errors += 3; tick(1); assert(s.state == ATMODULE_STARTING && s.counts.overruns == 3); cases++;
++}
++
++static void identity_at_retry(void)
++{
++	init(); feed("+READY\r\n"); tick(0);
++	const char *reply = "+VER:test\r\n";
++	memcpy(input, reply, strlen(reply)); in_len = strlen(reply); in_at = 0;
++	tick(500);
++	assert(s.state == ATMODULE_IDLE && !s.pending && out_len == 9);
++	cases++;
++	// A silent module still gets only bounded read-only retries, then a fault.
++	init(); feed("+READY\r\n"); tick(0);
++	tick(500); assert(out_len == 18 && s.state == ATMODULE_IDENTIFYING);
++	tick(1500); assert(s.state == ATMODULE_FAULT && !power);
++	cases++;
++}
++
++int main(void)
++{
++	lifecycle(); partitions(); invalid(); transmit(); properties(); adapter(); drains_when_idle(); identity_at_retry();
++	printf("atmodule: %u cases passed (no RF callback linked)\n",cases);
++	return 0;
++}
+diff --git a/tests/host/cpsFastTest.c b/tests/host/cpsFastTest.c
+index d17cbf8..eb7e5f0 100644
+--- a/tests/host/cpsFastTest.c
++++ b/tests/host/cpsFastTest.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // The fast codeplug protocol (core/cps/cps_fast.c, docs/spec/cps-fast.md) on a simulated flash with the DM-1701's
+ // layout: the LZ4 encoder and streaming decoder against a reference decoder and a second encoder, blank blocks, CRC
+@@ -980,6 +981,35 @@ static void test_settings_area(void)
+ 	CHECK(memcmp(area - BLOCK, other, BLOCK) == 0);	// the sector before it: written as sent
+ }
+ 
++static void test_disconnect(void)
++{
++	static uint8_t old[BLOCK], changed[BLOCK];
++	boot(&dm1701_map, true);
++	codeplug_block(old, 5);
++	codeplug_block(changed, 9);
++	memcpy(sim_flash_data + 0x3000, old, BLOCK);
++	CHECK(begin(CPSF_MODE_DIRECT) == DL_ST_OK);
++	CHECK(block_req(0x3000, CPSF_FMT_LZ4, 10, 0) == DL_ST_OK);
++	CHECK(state() == CPSF_ST_BLOCK && storage_buffer_acquire() == NULL);
++	cps_fast_disconnect();
++	CHECK(state() == CPSF_ST_IDLE && memcmp(sim_flash_data + 0x3000, old, BLOCK) == 0);
++	uint8_t *sector_buf = storage_buffer_acquire();
++	CHECK(sector_buf != NULL);
++	storage_buffer_release();
++
++	CHECK(begin(CPSF_MODE_STAGED) == DL_ST_OK && write_block(0x3000, changed, 61) == DL_ST_OK);
++	cps_fast_disconnect();
++	CHECK(state() == CPSF_ST_IDLE && !cps_fast_staging_busy());
++	CHECK(memcmp(sim_flash_data + 0x3000, old, BLOCK) == 0);
++	CHECK(begin(CPSF_MODE_STAGED) == DL_ST_OK && write_block(0x3000, changed, 61) == DL_ST_OK);
++	CHECK(op(CPSF_OP_COMMIT) == DL_ST_OK && state() == CPSF_ST_COMMITTING);
++	cps_fast_disconnect();
++	CHECK(state() == CPSF_ST_COMMITTING && tick_until_done(10));
++	CHECK(memcmp(sim_flash_data + 0x3000, changed, BLOCK) == 0 && !cps_fast_staging_busy());
++	CHECK(begin(CPSF_MODE_DIRECT) == DL_ST_OK);
++	cps_fast_disconnect();
++}
++
+ static void test_fast_programming_lock(void)
+ {
+ 	boot(&dm1701_map, true);
+@@ -1051,6 +1081,7 @@ int main(void)
+ 	test_power_cuts();
+ 	test_bad_records();
+ 	test_settings_area();
++	test_disconnect();
+ 	CHECK(sim_flash_violations() == 0);
+ 	sim_flash_free();
+ 	printf("# cpsFastTest: %d checks, %s\n", checks, failures ? "FAILED" : "PASSED");
+diff --git a/tests/host/cpsTest.c b/tests/host/cpsTest.c
+index 60c5840..ca864de 100644
+--- a/tests/host/cpsTest.c
++++ b/tests/host/cpsTest.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // The open-firmware CPS shim (core/cps) against a simulated flash holding an open-firmware codeplug, driven like qdmr's
+ // open-firmware UV380 driver does it: radio info, the session opening, 32-byte block reads of the regions it
+@@ -756,6 +757,88 @@ static void test_bad_requests(void)
+ 	CHECK(sim_flash_violations() == 0);
+ }
+ 
++static void test_disconnect(void)
++{
++	uint8_t before[32], changed[32], b[2048];
++	memcpy(before, sim_flash_data + 0x6000, sizeof(before));
++	memset(changed, 0xC7, sizeof(changed));
++	CHECK(x_prepare(0x6) && x_data(0x6000, changed, sizeof(changed), 0));
++	CHECK(control(0, 0));
++	const uint8_t partial[] = { 'C', 6 };
++	cps_feed(partial, sizeof(partial), now);
++	CHECK(cps_mid_request());
++	int old_reboots = reboots;
++	out_len = 0;
++	cps_disconnect();
++	cps_stats_t st;
++	cps_get_stats(&st);
++	CHECK(!st.pending && !st.session && !cps_mid_request());
++	now += CPS_STALL_MS + 1;
++	cps_feed(NULL, 0, now);
++	CHECK(out_len == 0 && reboots == old_reboots);
++	CHECK(memcmp(before, sim_flash_data + 0x6000, sizeof(before)) == 0);
++	uint8_t *sector_buf = storage_buffer_acquire();
++	CHECK(sector_buf != NULL);
++	storage_buffer_release();
++	CHECK(!x_commit() && control(6, 1) && reboots == old_reboots);
++	CHECK(read_block(1, 0x6000, sizeof(before), b) && memcmp(before, b, sizeof(before)) == 0);
++
++	// A bounded wireless reply is refused in full; the next supported request still works.
++	cps_set_read_limit(512);
++	CHECK(!read_block(1, 0x6000, sizeof(b), b) && is_nak() && out_writes == 1);
++	CHECK(read_block(1, 0x6000, 512, b) && out_len == 515);
++	cps_set_read_limit(0);
++	CHECK(read_block(1, 0x6000, sizeof(b), b) && out_len == sizeof(b) + 3);
++}
++
++static void test_wireless_timing(void)
++{
++	uint8_t req[8 + 1024] = { 'X', 2, 0, 0, 0x60, 0, 4, 0 };
++	for (size_t i = 8; i < sizeof(req); i++) req[i] = (uint8_t)i;
++	cps_set_request_timing(200, 2000);
++	CHECK(x_prepare(0x6));
++	out_len = out_writes = 0;
++	// The actual wire request arrives in 20-byte GATT fragments, with host-task ticks between them.
++	for (size_t off = 0; off < sizeof(req);) {
++		size_t n = sizeof(req) - off < 20 ? sizeof(req) - off : 20;
++		cps_feed(req + off, n, now);
++		off += n;
++		if (off < sizeof(req)) {
++			for (unsigned tick = 0; tick < 20; tick++) {
++				now += 5;
++				cps_feed(NULL, 0, now);
++				CHECK(out_len == 0 && cps_mid_request());
++			}
++		}
++	}
++	CHECK(out_len == 2 && out[0] == 'X' && out[1] == 2 && !cps_mid_request());
++	CHECK(x_commit() && memcmp(sim_flash_data + 0x6000, req + 8, 1024) == 0);
++
++	// Even gap-terminated display requests can be split across GATT packets.
++	const uint8_t line[] = { 'C', 2, 0, 0, 3, 1, 0, 'B', 'l', 'u', 'e', 't', 'o', 'o', 't', 'h', ' ', 'r', 'e', 'a', 'd', 0 };
++	out_len = out_writes = 0;
++	cps_feed(line, 20, now);
++	now += 100;
++	cps_feed(NULL, 0, now);
++	CHECK(out_len == 0 && cps_mid_request());
++	cps_feed(line + 20, sizeof(line) - 20, now);
++	CHECK(is_nak() && !cps_mid_request());
++
++	// A stopped transfer still times out; switching back restores the cable's original timeout.
++	out_len = out_writes = 0;
++	cps_feed(req, 8, now);
++	now += 2000;
++	cps_feed(NULL, 0, now);
++	CHECK(is_nak() && !cps_mid_request());
++	cps_set_request_timing(0, 0);
++	out_len = out_writes = 0;
++	cps_feed(req, 8, now);
++	now += CPS_STALL_MS;
++	cps_feed(NULL, 0, now);
++	CHECK(is_nak() && !cps_mid_request());
++	cps_disconnect();
++}
++
+ static void test_programming_pin(void)
+ {
+ 	uint8_t b[16];
+@@ -799,6 +882,8 @@ int main(void)
+ 	test_vfo();
+ 	test_session_timeout();
+ 	test_stray_reboot();
++	test_disconnect();
++	test_wireless_timing();
+ 	test_foreign();
+ 	test_settings_area();
+ 	sim_flash_free();
+diff --git a/tests/host/hostlinkBtTest.c b/tests/host/hostlinkBtTest.c
+new file mode 100644
+index 0000000..2b03823
+--- /dev/null
++++ b/tests/host/hostlinkBtTest.c
+@@ -0,0 +1,281 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
++// Real host dispatcher, module adapter, debug framing, PPP and KISS codecs; no RTOS or RF.
++#include <assert.h>
++#include <setjmp.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include "fuzz.h"
++#include "debuglink/dl_frame.h"
++#include "aprs/kiss.h"
++static void task_delay(uint32_t ticks);
++#define vTaskDelay(ticks) task_delay(ticks)
++#include "../../core/hostlink/hostlink.c"
++
++#ifndef dlog	// the driver logs through dlog() when the debug link is built
++void dlog(const char *fmt, ...)
++{
++	(void)fmt;
++}
++#endif
++
++static uint32_t clock_now = 100;
++static settings_t settings;
++static bool powered;
++static uint8_t raw_in[4096], raw_out[8192], cable_in[64];
++static size_t raw_len, raw_at, out_len, cable_len, cable_writes;
++static unsigned cases, side_resets, tnc_resets, cps_resets, reboots;
++static bool task_test;
++static unsigned task_reads, task_delays;
++static jmp_buf task_done;
++uint32_t hal_millis(void) { return clock_now; }
++void hal_delay_ms(uint32_t ms) { clock_now += ms; }
++settings_t *settings_begin(void) { return &settings; }
++void settings_end(uint32_t now) { (void)now; }
++void settings_read(settings_t *out) { *out = settings; }
++static bool stream_start(void) { return true; }
++static bool stream_connected(void) { return true; }
++static size_t raw_read(uint8_t *b, size_t n) {
++ if (task_test) assert(++task_reads <= 20); // a busy spin fails promptly instead of hanging the test
++ if (n > raw_len - raw_at) n = raw_len - raw_at;
++ memcpy(b, raw_in + raw_at, n); raw_at += n; return n;
++}
++static size_t raw_write(const uint8_t *b, size_t n) {
++ assert(n <= sizeof(raw_out) - out_len); memcpy(raw_out + out_len, b, n); out_len += n; return n;
++}
++static bool raw_wait(uint32_t ms) { clock_now += ms; return raw_len != raw_at; }
++static void power(bool on) { powered = on; }
++static void flush(void) { raw_len = raw_at = 0; }
++static uint32_t errors(void) { return 0; }
++static const hal_stream_t uart = { stream_start, stream_connected, raw_read, raw_wait, raw_write, NULL };
++static const atmodule_profile_t profile = { "test", NULL, 20, 5000, 2000, 500 };
++static const bt_module_t module = { &uart, power, flush, errors, &profile, 0, 0 };
++static size_t cable_read(uint8_t *b, size_t n) {
++ if (n > cable_len) n = cable_len;
++ memcpy(b, cable_in, n); cable_len -= n; return n;
++}
++static size_t cable_write(const uint8_t *b, size_t n) { (void)b; cable_writes += n; return n; }
++static bool cable_wait(uint32_t ms) {
++ if (task_test) longjmp(task_done, 1); // stop the real task only after it selects the cable
++ return raw_wait(ms);
++}
++static const hal_stream_t cable = { stream_start, stream_connected, cable_read, cable_wait, cable_write, NULL };
++static void reboot(void) { reboots++; }
++const board_t board = { .name = "fake", .host_port = &cable, .bt_module = &module };
++
++static unsigned net_resets, air_cancels;
++void hostlink_net_init(hostlink_net_serial_fn fn) { (void)fn; }
++void hostlink_net_set_control(bool passthrough, uint32_t ip) { (void)passthrough; (void)ip; }
++void hostlink_net_control_poll(void) {}
++void hostlink_net_poll(uint32_t now) { (void)now; }
++size_t hostlink_net_write(const uint8_t *b, size_t n) { (void)b; (void)n; assert(0); return 0; }
++void hostlink_net_disconnect(void) { net_resets++; }
++void airqCancel(uint8_t owner, uint32_t tag) { assert(owner == AIRQ_OWNER_GATEWAY && tag == 0); air_cancels++; }
++static uint8_t ppp_rx[PPP_RX_BUFFER];
++void hostlink_ppp_begin(bool active, uint32_t now) { ppp_start(active, now, now, ppp_rx); }
++size_t ppp_write(const uint8_t *b, size_t n) { return hostlink_port()->write(b, n); }
++void ppp_ip_in(uint8_t *p, int n) { (void)p; (void)n; }
++uint32_t ppp_local_ip(void) { return 0x0c000001; }
++uint32_t ppp_peer_ip(void) { return 0x0c000002; }
++
++static dl_parser_t parser;
++static uint8_t reply[DL_HDR + DL_REPLY_MAX + 2];
++static size_t ping(uint8_t cmd, const uint8_t *req, uint16_t n, uint8_t *out, size_t cap) {
++ assert(cmd == DL_CMD_PING && n + 1u <= cap); out[0] = DL_ST_OK; memcpy(out + 1, req, n); return n + 1u;
++}
++static void reply_write(const uint8_t *b, size_t n) { assert(hostlink_write(b, n) == n); }
++static size_t debug_feed(const uint8_t *b, size_t n, uint32_t now) {
++ return dl_parser_feed(&parser, b, n, now, ping, reply_write, reply);
++}
++static bool debug_partial(uint32_t now) { return dl_parser_in_frame(&parser, now); }
++static void debug_reset(void) { dl_parser_init(&parser); side_resets++; }
++static const hostlink_side_t debug_side = { DL_SOF1, debug_feed, debug_partial, debug_reset };
++static kiss_dec_t kiss;
++static uint8_t kiss_reply[2048];
++static size_t kiss_len;
++static bool claims(uint8_t b) { return b == KISS_FEND; }
++static bool kiss_partial(void) { return !kiss_dec_idle(&kiss); }
++static void kiss_feed(const uint8_t *b, size_t n, uint32_t now) {
++ (void)now;
++ for (size_t i = 0; i < n; i++) {
++  size_t count = kiss_dec_byte(&kiss, b[i]);
++  if (count) kiss_len = kiss_encode(kiss.buf[0], kiss.buf + 1, count - 1, kiss_reply, sizeof(kiss_reply));
++ }
++}
++static size_t kiss_output(uint8_t *b, size_t n) {
++ if (n > kiss_len) n = kiss_len;
++ memcpy(b, kiss_reply, n); memmove(kiss_reply, kiss_reply + n, kiss_len - n); kiss_len -= n; return n;
++}
++static void kiss_reset(void) { kiss_dec_init(&kiss); kiss_len = 0; tnc_resets++; }
++static const hostlink_tnc_t kiss_tnc = { claims, kiss_feed, kiss_partial, kiss_output, kiss_reset };
++static size_t cps_partial;
++void cps_disconnect(void) { cps_partial = 0; cps_resets++; }
++static bool cps_pending(void) { return cps_partial != 0; }
++static void cps_feed_fake(const uint8_t *b, size_t n, uint32_t now) { (void)b; (void)now; cps_partial += n; }
++
++static void queue(const void *b, size_t n) {
++ assert(raw_at == raw_len && n <= sizeof(raw_in)); memcpy(raw_in, b, n); raw_at = 0; raw_len = n;
++}
++static void task_delay(uint32_t ticks) {
++ assert(task_test && ticks == 1 && hostlink_port() == &atmodule_stream && cps_partial == 0);
++ clock_now += ticks;
++ if (++task_delays == 3) queue("OK\r\n", 4); // the peer can ACK while this task yields
++}
++static void service(void) {
++ bool more = hostlink_port()->wait_rx(0);
++ if (session_ended) reset_session();
++ uint8_t b[64];
++ while (more) {
++  size_t n = hostlink_port()->read(b, sizeof(b)); if (!n) break;
++  size_t p = port_ppp(b, n, clock_now);
++  if (p < n) dispatch(b + p, n - p, clock_now);
++ }
++ if (session_ended) reset_session();
++ port_reboot_now(clock_now);
++}
++static void control(const char *s) { queue(s, strlen(s)); service(); }
++static void connect_bt(void) {
++ assert(hostlink_request_port(true)); port_switch_now(); assert(hostlink_bluetooth_selected());
++ service(); assert(powered && hostlink_bluetooth_state() == HOSTLINK_BT_STARTING);
++ control("+READY\r\n"); assert(out_len >= 9 && hostlink_bluetooth_state() == HOSTLINK_BT_IDENTIFYING); out_len = 0;
++ control("+VER:test\r\nOK\r\n"); assert(hostlink_bluetooth_state() == HOSTLINK_BT_READY);
++}
++static void envelope(const uint8_t *b, size_t n) {
++ uint8_t frame[1024]; int h = snprintf((char *)frame, sizeof(frame), "+DATA:00,%u\r\n", (unsigned)n);
++ assert(n && n <= 999); memcpy(frame + h, b, n); queue(frame, h + n); service();
++}
++static size_t drain(uint8_t *decoded) {
++ size_t len = 0;
++ for (unsigned i = 0; i < 100 && !atmodule_stream_drained(); i++) {
++  service();
++  if (out_len) {
++   unsigned n = 0; int h = 0;
++   assert(sscanf((char *)raw_out, "AT+DATA=00,%u\r\n%n", &n, &h) == 1);
++   // scanf whitespace can consume binary whitespace: locate the actual header terminator.
++   h = 0; while (raw_out[h] != '\n') h++; h++;
++   assert(out_len == (size_t)h + n); memcpy(decoded + len, raw_out + h, n); len += n;
++   out_len = 0; control("OK\r\n");
++  }
++ }
++ assert(atmodule_stream_drained()); return len;
++}
++int main(void) {
++ hostlink_set_side_protocol(&debug_side); hostlink_set_tnc(&kiss_tnc);
++ hostlink_set_cps_handler(cps_feed_fake, cps_pending);
++ assert(hostlink_port() == &cable && !powered && hostlink_bluetooth_state() == HOSTLINK_BT_OFF); cases++;
++ connect_bt();
++ uint8_t request[128], decoded[2048], expected[128];
++ memcpy(request + DL_HDR, "hello", 5); size_t n = dl_frame(request, DL_CMD_PING, 7, 5);
++ for (size_t i = 0; i < n; i++) envelope(request + i, 1);
++ expected[DL_HDR] = DL_ST_OK; memcpy(expected + DL_HDR + 1, "hello", 5);
++ size_t want = dl_frame(expected, DL_CMD_PING | 0x80, 7, 6);
++ assert(drain(decoded) == want && memcmp(decoded, expected, want) == 0 && cable_writes == 0);
++ assert(hostlink_bluetooth_state() == HOSTLINK_BT_CONNECTED); cases++;
++ fuzz_t f; fuzz_init(&f, 0xB71057);
++ for (unsigned trial = 0; trial < 1000; trial++) {
++  uint8_t payload[256], frame[520]; size_t len = 1 + fuzz_next(&f) % sizeof(payload);
++  for (size_t i = 0; i < len; i++) payload[i] = (uint8_t)fuzz_next(&f);
++  n = kiss_encode(0, payload, len, frame, sizeof(frame));
++  mode = HOSTLINK_IDLE; side_ended = true;
++  for (size_t at = 0; at < n;) {
++   size_t part = 1 + fuzz_next(&f) % 20; if (part > n - at) part = n - at;
++   clock_now += 5; envelope(frame + at, part); at += part;
++  }
++  assert(kiss_len == n); assert(hostlink_write(kiss_reply, kiss_len) == kiss_len); kiss_len = 0;
++  assert(drain(decoded) == n && memcmp(decoded, frame, n) == 0); cases++;
++ }
++ n = dl_frame(request, DL_CMD_PING, 7, 5);
++ // Delayed payload fragments containing an MMDVM marker still belong to their open protocol.
++ uint8_t binary_ping[DL_HDR + 4], binary_reply[DL_HDR + 5];
++ binary_ping[DL_HDR] = 0xE0;
++ size_t binary_len = dl_frame(binary_ping, DL_CMD_PING, 9, 1);
++ binary_reply[DL_HDR] = DL_ST_OK; binary_reply[DL_HDR + 1] = 0xE0;
++ size_t binary_want = dl_frame(binary_reply, DL_CMD_PING | 0x80, 9, 2);
++ reset_session(); envelope(binary_ping, DL_HDR); clock_now += 5;
++ envelope(binary_ping + DL_HDR, binary_len - DL_HDR);
++ assert(drain(decoded) == binary_want && memcmp(decoded, binary_reply, binary_want) == 0); cases++;
++ const uint8_t binary_kiss[] = { KISS_FEND, 0, 0xE0, 3, 0, KISS_FEND };
++ reset_session(); envelope(binary_kiss, 2); clock_now += 5;
++ envelope(binary_kiss + 2, sizeof(binary_kiss) - 2);
++ assert(kiss_len == sizeof(binary_kiss) && memcmp(kiss_reply, binary_kiss, kiss_len) == 0);
++ reset_session(); envelope(request, n); assert(drain(decoded) == want); cases++;
++ // Every partial debug request is abandoned at DISC, then a complete request works.
++ n = dl_frame(request, DL_CMD_PING, 7, 5);
++ for (size_t cut = 1; cut < n; cut++) {
++  reset_session(); envelope(request, cut); assert(debug_partial(clock_now));
++  unsigned old = side_resets; control("+DISC\r\n");
++  assert(side_resets == old + 1 && !debug_partial(clock_now) && mode == HOSTLINK_IDLE);
++  envelope(request, n); assert(drain(decoded) == want); cases++;
++ }
++ // A hotspot request cannot take the wireless stream or leak into the CPS parser.
++ control("+DISC\r\n");
++ const uint8_t mmdvm_start[] = { 0xE0, 3, 0 };
++ envelope(mmdvm_start, sizeof(mmdvm_start));
++ assert(mode == HOSTLINK_IDLE && cps_partial == 0); cases++;
++ const uint8_t mmdvm_payload[] = { 0xE0, 7, 0x1A, 'W', DL_SOF1, KISS_FEND, PPP_FLAG };
++ for (size_t cut = 1; cut < sizeof(mmdvm_payload); cut++) {
++  reset_session(); envelope(mmdvm_payload, cut); clock_now += 10;
++  envelope(mmdvm_payload + cut, sizeof(mmdvm_payload) - cut);
++  assert(mode == HOSTLINK_IDLE && cps_partial == 0 && !debug_partial(clock_now) && !ppp_running());
++  envelope(request, n); assert(drain(decoded) == want); cases++;
++ }
++ uint8_t mmdvm_long[256];
++ memset(mmdvm_long, 'W', sizeof(mmdvm_long));
++ mmdvm_long[0] = 0xE0; mmdvm_long[1] = 0; mmdvm_long[2] = 1;
++ reset_session();
++ for (size_t i = 0; i < sizeof(mmdvm_long); i++) {
++  clock_now += 10; envelope(mmdvm_long + i, 1);
++ }
++ assert(mode == HOSTLINK_IDLE && cps_partial == 0 && !debug_partial(clock_now));
++ envelope(request, n); assert(drain(decoded) == want); cases++;
++ reset_session(); envelope(mmdvm_start, 1); control("+DISC\r\n");
++ envelope(request, n); assert(drain(decoded) == want); cases++;
++ const uint8_t partial[] = { KISS_FEND, 0, 1, KISS_FESC };
++ envelope(partial, sizeof(partial)); assert(kiss_partial()); control("+DISC\r\n");
++ assert(!kiss_partial() && kiss_len == 0); cases++;
++ envelope((const uint8_t *)"R", 1); assert(cps_partial == 1); control("+DISC\r\n");
++ assert(cps_partial == 0 && cps_resets); cases++;
++ envelope((const uint8_t *)"~", 1); assert(ppp_running()); control("+DISC\r\n");
++ assert(!ppp_running() && !ppp_on); cases++;
++ // Normal reboot waits for the wireless reply; a lost peer cancels the request.
++ envelope(request, n); hostlink_request_reboot(reboot); service();
++ assert(reboots == 0 && !atmodule_stream_drained());
++ assert(drain(decoded) == want && reboots == 1 && !reboot_pending); cases++;
++ envelope(request, n); hostlink_request_reboot(reboot); control("+DISC\r\n");
++ service(); assert(reboots == 1 && !reboot_pending); out_len = 0; cases++;
++ // A late output overflow can end the session after the task's earlier disconnect check.
++ envelope(request, n); hostlink_request_reboot(reboot);
++ uint8_t oversized[ATMODULE_QUEUE + 1] = { 0 };
++ assert(hostlink_write(oversized, sizeof(oversized)) < sizeof(oversized) && session_ended);
++ assert(atmodule_stream_drained()); port_reboot_now(clock_now);
++ assert(reboots == 1 && !reboot_pending); service(); out_len = 0; cases++;
++ connect_bt();
++ // Exercise the production task: pending TX plus decoded RX must yield without dispatching stale input.
++ envelope(request, n); service(); assert(out_len > 0 && !atmodule_stream_drained());
++ queue("+DATA:00,1\r\nR", 13);
++ assert(atmodule_stream.wait_rx(0) && cps_partial == 0);
++ assert(hostlink_request_port(false)); hostlink_request_reboot(reboot);
++ port_reboot_now(clock_now); assert(reboots == 1 && !reboot_pending); cases++;
++ task_test = true; task_reads = task_delays = 0;
++ if (setjmp(task_done) == 0) hostlink_task(NULL);
++ task_test = false;
++ assert(task_delays >= 3 && task_delays <= 4 && hostlink_port() == &cable && !powered);
++ assert(port_switch < 0 && cps_partial == 0 && mode == HOSTLINK_IDLE && reboots == 1); cases++;
++ out_len = 0; connect_bt();
++ // Stale TX and partial input die on restart/fault, including a fresh peer in the same batch.
++ envelope(request, 3); control("+READY\r\n+DATA:00,1\r\nx");
++ assert(!debug_partial(clock_now) && mode == HOSTLINK_IDLE); out_len = 0;
++ control("+VER:test\r\nOK\r\n"); envelope(request, n);
++ control("+DATA:00,0\r\n"); assert(!powered && !hostlink_port()->connected());
++ assert(atmodule_stream_drained() && hostlink_bluetooth_state() == HOSTLINK_BT_FAULT); cases++;
++ cable_len = 1; cable_in[0] = 'R';
++ assert(hostlink_request_port(false)); port_switch_now();
++ assert(hostlink_port() == &cable && !powered && cable_len == 0 && !hostlink_bluetooth_selected());
++ assert(hostlink_bluetooth_state() == HOSTLINK_BT_OFF);
++ // Cable recovers immediately and has no queued wireless session.
++ assert(hostlink_write((const uint8_t *)"ok", 2) == 2 && cable_writes == 2); cases++;
++ printf("hostlinkBtTest: %u cases (1000 seeded KISS partitions), passed\n", cases);
++ return 0;
++}
+diff --git a/tests/host/moduleUartTest.c b/tests/host/moduleUartTest.c
+new file mode 100644
+index 0000000..ad434ff
+--- /dev/null
++++ b/tests/host/moduleUartTest.c
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC
++// Exercise the production UART backend with a fake interrupt source and finite TX FIFO.
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#define PLATFORM_HRC7000_H
++#define pdMS_TO_TICKS(ms) (ms)
++static bool irq_on, rx_on, flag_next;
++static uint32_t setup_base, setup_baud, sleeps, clears;
++static unsigned registered_irq;
++static void (*handler)(void);
++static uint8_t incoming, sent[16];
++static size_t sent_len, room;
++static void hrc_uart_setup(uint32_t base, uint32_t baud) { setup_base = base; setup_baud = baud; }
++static void hrc_irq_register(unsigned irq, void (*fn)(void)) { registered_irq = irq; handler = fn; }
++static void hrc_irq_enable(unsigned irq, bool on) { assert(irq == registered_irq); irq_on = on; }
++static void hrc_uart_rx_irq(uint32_t base, bool on) { assert(base == setup_base); rx_on = on; }
++static void hrc_uart_rx_clear(uint32_t base) { assert(base == setup_base); clears++; }
++static uint32_t hrc_uart_rx_isr(uint32_t base, void (*rx)(uint8_t, bool))
++{
++	assert(base == setup_base);
++	rx(incoming, flag_next);
++	return 1;
++}
++static bool hrc_uart_try_tx(uint32_t base, uint8_t b)
++{
++	assert(base == setup_base);
++	if (room == 0) return false;
++	assert(sent_len < sizeof(sent));
++	room--; sent[sent_len++] = b;
++	return true;
++}
++static void vTaskDelay(uint32_t ms) { sleeps += ms; }
++#include "../../platform/hrc7000/uart_module.c"
++
++int main(void)
++{
++	uint8_t b[16];
++	assert(!hrc_module_uart_stream.start());
++	hrc_module_uart_listen(false); // board boot before the UART has been configured
++	hrc_module_uart_configure(0x14090000u, 13, 115200);
++	assert(hrc_module_uart_stream.start());
++	assert(setup_base == 0x14090000u && setup_baud == 115200 && registered_irq == 13);
++	assert(!irq_on && !rx_on && handler != NULL);
++	hrc_module_uart_flush();
++	assert(!irq_on && !rx_on); // a flush while disabled must not re-enable a held-low RX line
++	hrc_module_uart_listen(true);
++	assert(irq_on && rx_on);
++	incoming = 0x7e; handler(); incoming = 0; handler();
++	assert(hrc_module_uart_stream.read(b, sizeof(b)) == 2 && b[0] == 0x7e && b[1] == 0);
++	flag_next = true; handler(); flag_next = false;
++	assert(hrc_module_uart_errors() == 1 && hrc_module_uart_stream.read(b, sizeof(b)) == 0);
++	for (unsigned i = 0; i < RING_SIZE; i++) handler();
++	assert(hrc_module_uart_errors() == 2); // retain queued data, never overwrite on a full ring
++	hrc_module_uart_flush();
++	assert(irq_on && rx_on && hrc_module_uart_stream.read(b, sizeof(b)) == 0);
++	room = 2;
++	assert(hrc_module_uart_stream.write((const uint8_t *)"test", 4) == 2);
++	room = 2;
++	assert(hrc_module_uart_stream.write((const uint8_t *)"st", 2) == 2);
++	assert(sent_len == 4 && memcmp(sent, "test", 4) == 0);
++	incoming = 0xaa; handler();
++	hrc_module_uart_listen(false);
++	assert(!irq_on && !rx_on);
++	hrc_module_uart_flush();
++	assert(!irq_on && !rx_on && hrc_module_uart_stream.read(b, sizeof(b)) == 0);
++	room = 1;
++	assert(hrc_module_uart_stream.write((const uint8_t *)"x", 1) == 0);
++	assert(!hrc_module_uart_stream.wait_rx(5) && sleeps == 5);
++	assert(hrc_module_uart_stream.start() && !irq_on && !rx_on);
++	hrc_module_uart_listen(true);
++	incoming = 0x55; handler();
++	assert(hrc_module_uart_stream.read(b, 1) == 1 && b[0] == 0x55 && clears > 0);
++	puts("moduleUartTest: startup, binary RX, errors, overflow, short TX and power-off/restart passed");
++	return 0;
++}
+diff --git a/tests/host/pppTest.c b/tests/host/pppTest.c
+index 5a42689..2147a04 100644
+--- a/tests/host/pppTest.c
++++ b/tests/host/pppTest.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // PPP on the serial host link (core/net/ppp.c) and its glue to the IP gateway (core/hostlink/hostlink_ppp.c), against a
+ // scripted peer with its own table driven FCS: framing (escapes, the ACCM both ways, FCS good and bad, frames split
+@@ -52,7 +53,9 @@ static size_t port_write(const uint8_t *b, size_t n)
+ static bool port_true(void) { return true; }
+ static size_t port_read(uint8_t *b, size_t n) { (void)b; (void)n; return 0; }
+ static bool port_wait(uint32_t t) { (void)t; return false; }
+-static const hal_stream_t port = { port_true, port_true, port_read, port_wait, port_write };
++static const hal_stream_t port = {
++	.start = port_true, .connected = port_true, .read = port_read, .wait_rx = port_wait, .write = port_write,
++};
+ const board_t board = { .name = "fake", .host_port = &port, .netif = &hostlink_ppp_netif };
+ 
+ bool ipGatewaySendFrame(const uint8_t *f, int length) { return board.netif->send(f, length); }
+@@ -898,6 +901,23 @@ static void check_output(void)
+ 	out_len = out_pos = 0;
+ }
+ 
++static void test_disconnect(void)
++{
++	open_link();
++	const uint8_t partial[] = { 0x7E, 0xFF, 0x7D };
++	CHECK(ppp_input(partial, sizeof(partial), now_ms) == sizeof(partial));
++	out_len = out_pos = 0;
++	ppp_disconnect();
++	CHECK(!ppp_running() && !ppp_ip_up() && !board.netif->up() && !board.netif->selected());
++	now_ms += PPP_RESTART_MS;
++	ppp_poll(now_ms);
++	CHECK(out_len == 0);  // no Terminate or stale retry sent to the next host
++	CHECK(ppp_input(partial, sizeof(partial), now_ms) == 0);
++	open_link();
++	CHECK(ppp_ip_up());
++	ppp_disconnect();
++}
++
+ static void test_fuzz(void)
+ {
+ 	fuzz_t f;
+@@ -1040,6 +1060,7 @@ int main(void)
+ 	test_terminate();
+ 	test_leaving();
+ 	test_renegotiate();
++	test_disconnect();
+ 	test_fuzz();
+ 
+ 	free(rxbuf);
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 711ad78..5682b5d 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -479,8 +479,16 @@ static const hal_radio_t tone_radio = { .rx_tone_test = r_rx_tone_test };
+ // The broadcast receiver (the "bcast" token): the UI needs its frequency range and tuning grid
+ static const hal_bcast_t fm_broadcast = { .lo_khz = 65000, .hi_khz = 108000, .grid_khz = 50 };
+ 
++#if CONFIG_BT_MODULE_TRANSPORT
++#include "../../../drivers/bt/atmodule/atmodule.h"
++static const bt_module_t sim_bt_module = { 0 }; // UI presence only; no hardware calls
++#endif
++
+ board_t board = {
+ 	.name = "Simulator", .bands = bands, .band_count = 3, .rx_ext_on = &rx_ext_on,
++#if CONFIG_BT_MODULE_TRANSPORT
++	.bt_module = &sim_bt_module,
++#endif
+ 	.power_count = 9, .power_names = power_names,
+ 	.power_default = 4, .display = &disp, .power = &power, .afsk = &afsk, .vocoder = &vocoder,
+ };
+@@ -772,6 +780,11 @@ bool radio_req_dmr_replay(radio_dmr_replay_cmd_t cmd)
+ }
+ #endif
+ 
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++static ui_bluetooth_state_t sim_bt_state;
++ui_bluetooth_state_t ui_svc_bluetooth_state(void) { return sim_bt_state; }
++#endif
++
+ int32_t ui_svc_setting_get(uint8_t id)
+ {
+ #if CONFIG_DMR_REPLAY
+@@ -783,6 +796,13 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 
+ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ {
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	if (id == UI_SET_HOST_PORT) {
++		if (board.bt_module == NULL || value < 0 || value > 1)
++			return false;
++		sim_bt_state = value ? UI_BT_STARTING : UI_BT_OFF;
++	}
++#endif
+ #if CONFIG_DMR_REPLAY
+ 	if (id == UI_SET_DMR_REPLAY)
+ 		return radio_req_dmr_replay(value ? RADIO_DMR_REPLAY_ON : RADIO_DMR_REPLAY_OFF);
+@@ -3117,6 +3137,7 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	ui_svc_setting_set(UI_SET_AUTO_LOCK_S, 0);
+ 	ui_svc_setting_set(UI_SET_ARS_SERVER, 0);
+ 	ui_svc_setting_set(UI_SET_IP_GATEWAY, 0);
++	ui_svc_setting_set(UI_SET_HOST_PORT, 0);
+ 	ui_svc_setting_set(UI_SET_PTT_LOCKED, 1);
+ 	for (uint8_t id = UI_SET_CALL_END_TONE; id <= UI_SET_EMERGENCY_TONE; id++) {
+ 		if (id != UI_SET_ZONE_SCAN_DWELL)
+@@ -3314,6 +3335,7 @@ static bool check(const char *kv, char *err, size_t len)
+ 	else if (strcmp(key, "txid") == 0) snprintf(got, sizeof got, "%u", (unsigned)sim_rec.tx_id);
+ 	else if (strcmp(key, "txpriv") == 0) snprintf(got, sizeof got, "%u", sim_rec.tx_private);
+ 	else if (strcmp(key, "talk") == 0) snprintf(got, sizeof got, "%u", (unsigned)view.dmr.target_id);
++	else if (strcmp(key, "hostport") == 0) snprintf(got, sizeof got, "%d", (int)ui_svc_setting_get(UI_SET_HOST_PORT));
+ 	else if (strcmp(key, "vol") == 0) snprintf(got, sizeof got, "%d", (int)ui_svc_setting_get(UI_SET_VOLUME));
+ 	else if (strcmp(key, "locked") == 0) snprintf(got, sizeof got, "%u", s.locked);
+ 	else if (strcmp(key, "volhold") == 0) snprintf(got, sizeof got, "%u", vol_held);
+@@ -4179,7 +4201,18 @@ static bool run_token(char *t, char *err, size_t len)
+ 		advance(300);
+ 		return true;
+ 	}
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	if (strcmp(t, "bt-state") == 0 && arg != NULL) {
++		int s = atoi(arg);
++		if (s < UI_BT_OFF || s > UI_BT_FAULT)
++			return false;
++		sim_bt_state = (ui_bluetooth_state_t)s;
++		advance(20);
++		return true;
++	}
++#endif
+ 	if (strcmp(t, "reboot") == 0) {		// power off and on: the screens start over, the settings stay
++		ui_svc_setting_set(UI_SET_HOST_PORT, 0);	// the transport choice lasts only this boot
+ 		to_selected();	// the saved position is the selected channel's (radio-features.md 2.1)
+ 		view.scan = 0;
+ 		ui_app_init();
+diff --git a/tests/host/stubs/hostlink_rtos/FreeRTOS.h b/tests/host/stubs/hostlink_rtos/FreeRTOS.h
+new file mode 100644
+index 0000000..f007d61
+--- /dev/null
++++ b/tests/host/stubs/hostlink_rtos/FreeRTOS.h
+@@ -0,0 +1,9 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++#ifndef HOSTLINK_TEST_RTOS_H
++#define HOSTLINK_TEST_RTOS_H
++// The test drives task passes directly; starting a real task is an error.
++#include <assert.h>
++#define xTaskCreate(fn, name, stack, arg, priority, handle) ((void)(fn), assert(0))
++#define vTaskDelete(handle) assert(0)
++#endif
+diff --git a/tests/host/stubs/hostlink_rtos/task.h b/tests/host/stubs/hostlink_rtos/task.h
+new file mode 100644
+index 0000000..1856980
+--- /dev/null
++++ b/tests/host/stubs/hostlink_rtos/task.h
+@@ -0,0 +1,3 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++#include "FreeRTOS.h"
+diff --git a/tests/host/tftpTest.c b/tests/host/tftpTest.c
+index dfb8162..d621b59 100644
+--- a/tests/host/tftpTest.c
++++ b/tests/host/tftpTest.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT Copyright (c) 2026 The RadioFoundry Authors The TFTP server (core/net/tftp.c) behind
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // the real IP gateway, driven by a small client in this file: reads with and without options, blksize negotiation and
+ // clamping, tsize, the empty last block, block number roll-over, timeouts and retransmits, duplicate ACKs, foreign
+ // TIDs, busy, refusals, writes with a slow commit, the dally, a client's error. Then codeplug.bin
+@@ -520,6 +521,55 @@ static void test_writes(void)
+ 	drain();
+ }
+ 
++// Disconnecting a host drops partial writes, but a durable commit must finish quietly and allow a fresh client.
++static void test_disconnect(void)
++{
++	pkt_t k;
++	tftp_stats_t st;
++	uint8_t src[512];
++	memset(src, 0x5A, sizeof(src));
++	drain();
++	commit_result = TFTP_OK;
++	int before = aborts;
++	request(2, CPORT, "wr.bin", "octet", NULL);
++	CHECK(next_pkt(&k) && get16(k.p) == 4);
++	send_data(k.sport, 1, src, sizeof(src));
++	CHECK(next_pkt(&k) && get16(k.p) == 4);
++	tftpDisconnect();
++	tftpStats(&st);
++	CHECK(st.state == TFTP_IDLE && aborts == before + 1);
++	tick(5000);
++	CHECK(!next_pkt(&k));
++
++	for (int fail = 0; fail < 2; fail++) {
++		before = aborts;
++		commits_pending = 3;
++		commit_result = fail ? TFTP_FAIL(TFTP_ERR_OTHER) : TFTP_OK;
++		request(2, CPORT, "wr.bin", "octet", NULL);
++		CHECK(next_pkt(&k) && get16(k.p) == 4);
++		uint16_t tid = k.sport;
++		send_data(tid, 1, src, 10);
++		tftpStats(&st);
++		CHECK(st.state == TFTP_COMMITTING && !next_pkt(&k));
++		tftpDisconnect();
++		// Even a retransmission or a new peer cannot get a reply from the departed transfer.
++		send_data(tid, 1, src, 10);
++		request(1, CPORT + 1, "ram.bin", "octet", NULL);
++		tick(10);
++		tftpStats(&st);
++		CHECK(st.state == TFTP_COMMITTING && aborts == before && !next_pkt(&k));
++		tick(10);
++		tftpStats(&st);
++		CHECK(st.state == TFTP_IDLE && aborts == before && !next_pkt(&k));
++		// finish() clears disconnected: this must work without reinitializing the server.
++		request(1, CPORT + 1, "ram.bin", "octet", NULL);
++		CHECK(next_pkt(&k) && get16(k.p) == 3 && k.dport == CPORT + 1);
++		tftpDisconnect();
++	}
++	commit_result = TFTP_OK;
++	drain();
++}
++
+ // ---- codeplug.bin on a simulated flash ----
+ 
+ #define FLASH_SIZE	0x400000u
+@@ -1143,6 +1193,7 @@ int main(void)
+ 	test_reads();
+ 	test_refusals();
+ 	test_writes();
++	test_disconnect();
+ 	test_codeplug();
+ 	test_settings_area();
+ 	test_power_cuts();
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 5855388..3a8fa95 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1006,6 +1006,24 @@ static const flow_t flows[] = {
+ 	{ "S DMR ID: past the last is refused", "ok 7 0 ok", "1 6 7 7 6 4 1 6", "toast=IDs_go_up", 8, false },
+ 	{ "S DMR ID: the refused digit isn't kept", "ok 7 0 ok", "1 6 7 7 6 4 1 6 ok", "set76=1677641", 9, false },
+ 	{ "S DMR ID 0 is refused", "ok 7 0 ok 3 1 ok", "0 ok", "set76=31 toast=IDs_start screen=dmr-id", 2, false },
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	{ "S host port defaults to cable", "", "ok 7 6 up up up wait:1000", "screen=group focus=Host_port hostport=0", 6, false },
++	{ "S host port Bluetooth", "ok 7 6 up up up", "ok wait:1000", "screen=group focus=Host_port hostport=1", 1, false },
++	{ "S host port cable recovery", "ok 7 6 up up up ok", "ok wait:1000", "screen=group focus=Host_port hostport=0", 1, false },
++	{ "S host port restart returns to cable", "ok 7 6 up up up ok", "reboot ok 7 6 up up up wait:1000",
++	  "screen=group focus=Host_port hostport=0", 6, false },
++	{ "S Bluetooth status is off at boot", "", "ok 7 6 up up ok", "focus=Bluetooth_status toast=Off hostport=0", 6, false },
++	{ "S Bluetooth selection is not a connected peer", "ok 7 6 up up up ok", "down ok",
++	  "focus=Bluetooth_status toast=Starting hostport=1", 2, false },
++	{ "S Bluetooth status identifying", "ok 7 6 up up up ok down", "bt-state:2 wait:1000",
++	  "focus=Bluetooth_status shows=Identifying hostport=1", 0, false },
++	{ "S Bluetooth status ready", "ok 7 6 up up up ok down", "bt-state:3 wait:1000",
++	  "focus=Bluetooth_status shows=Ready hostport=1", 0, false },
++	{ "S Bluetooth status connected", "ok 7 6 up up up ok down", "bt-state:4 wait:1000",
++	  "focus=Bluetooth_status shows=Connected hostport=1", 0, false },
++	{ "S Bluetooth status fault", "ok 7 6 up up up ok down", "bt-state:5 wait:1000",
++	  "focus=Bluetooth_status shows=Fault hostport=1", 0, false },
++#endif
+ 	// Data services (Settings > Connections, the last row; set86 ARS server, set87 IP gateway, the codeplug's settings
+ 	// area): typed as the DMR ID, 0 turns the service off
+ 	{ "S data services opens", "", "ok 7 6 up ok", "screen=data-services shows=ARS_server shows=IP_gateway shows=Off", 5,
+diff --git a/tools/rfoundry/rfoundry/registry.json b/tools/rfoundry/rfoundry/registry.json
+index 919f9c9..744bcab 100644
+--- a/tools/rfoundry/rfoundry/registry.json
++++ b/tools/rfoundry/rfoundry/registry.json
+@@ -571,6 +571,159 @@
+    "build_options": [],
+    "cps_radio_types": []
+   },
++  "dm36": {
++   "id": "dm36",
++   "name": "Baofeng DM-36",
++   "model": "DM-36",
++   "part_of": null,
++   "platform": "hrc7000",
++   "platform_stubs": [],
++   "family": "boot-rom",
++   "link": "serial-cable",
++   "release": "testing",
++   "debuglink_names": [
++    "Baofeng DM-36",
++    "dm36"
++   ],
++   "rom_base": 50331648,
++   "app_base": 50380800,
++   "flash_end": 51380224,
++   "app_region": [
++    50380800,
++    51281920
++   ],
++   "sectors": [
++    [
++     0,
++     50380800,
++     901120
++    ],
++    [
++     1,
++     51281920,
++     98304
++    ]
++   ],
++   "protected": [
++    [
++     50331648,
++     50380800
++    ]
++   ],
++   "protect": [
++    {
++     "mem": "data",
++     "start": 0,
++     "end": 823296,
++     "what": "radio-owned header and native codeplug pool, including factory calibration (hardware-dm36.md 10)"
++    },
++    {
++     "mem": "data",
++     "start": 823296,
++     "end": 1347584,
++     "what": "dense radio-owned data (hardware-dm36.md 10)"
++    },
++    {
++     "mem": "data",
++     "start": 1376256,
++     "end": 1531904,
++     "what": "boot images (hardware-dm36.md 10)"
++    },
++    {
++     "mem": "data",
++     "start": 1572864,
++     "end": 2072576,
++     "what": "radio-owned tables and fonts (hardware-dm36.md 10)"
++    },
++    {
++     "mem": "data",
++     "start": 2101248,
++     "end": 2613248,
++     "what": "radio-owned data and voice prompts (hardware-dm36.md 10)"
++    },
++    {
++     "mem": "data",
++     "start": 7192576,
++     "end": 7241728,
++     "what": "sparse radio-owned sectors (hardware-dm36.md 10)"
++    },
++    {
++     "mem": "data",
++     "start": 14680064,
++     "end": 15728640,
++     "what": "reserved gap before the native codeplug (hardware-dm36.md 10.3)"
++    }
++   ],
++   "keep_codec_supported": false,
++   "first_stage": null,
++   "codec_tool": "hrc7000_codec",
++   "codec_stock": [],
++   "codec": {
++    "id": "dm36-020",
++    "windows": [
++     [
++      51281920,
++      98304
++     ]
++    ],
++    "installed": [],
++    "sources": [
++     "a program flash read of the radio"
++    ]
++   },
++   "codec_code": 51281920,
++   "codec_slot": [
++    51281920,
++    51380224
++   ],
++   "codec_run": [
++    276992,
++    360448
++   ],
++   "codec_tables": [
++    402656840,
++    402669172
++   ],
++   "loader_id": "BFUV36-V1",
++   "loader_keys": "PTT + SK1 (reported)",
++   "loader_sign": "",
++   "bootloader_steps": [
++    "With the owner supervising, verify complete program- and data-flash backups and the recovery procedure before any write.",
++    "Enter the SoC boot ROM and load the universal stub with this board profile; do not use the stock updater.",
++    "Confirm the target, image bounds and readback plan; write only the reviewed application at program offset 0xC000, preserving 0x0000-0xBFFF.",
++    "Keep data flash read-only. Read back and compare the application before attempting a supervised first boot."
++   ],
++   "stock_download": null,
++   "key_sha256": null,
++   "key_prefix": null,
++   "dfu_ids": null,
++   "dfu_string1": null,
++   "dfu_product": null,
++   "dfu_layout": null,
++   "original_version": null,
++   "original_backup": null,
++   "stub": {
++    "tool": "stubtool",
++    "id": 5,
++    "tested": false,
++    "latch": 255,
++    "key": 255,
++    "nand": false,
++    "progmem": 1048576,
++    "stock_console": null,
++    "rom_entry": null,
++    "led": {
++     "red": 33,
++     "green": 32
++    },
++    "calibration": {
++     "area": 823296,
++     "page_id": 2
++    }
++   },
++   "build_options": [],
++   "cps_radio_types": []
++  },
+   "md380": {
+    "id": "md380",
+    "name": "TYT MD-380",
