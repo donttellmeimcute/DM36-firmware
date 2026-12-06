@@ -1,0 +1,378 @@
+diff --git a/boards/dm32/audio_route.h b/boards/dm32/audio_route.h
+index 0eaba36..af840dc 100644
+--- a/boards/dm32/audio_route.h
++++ b/boards/dm32/audio_route.h
+@@ -18,12 +18,13 @@ typedef struct {
+ 	bool transmitting;
+ 	bool pcm;		// a tone or DMR voice plays through the codec
+ 	bool rx_audio;		// the squelch is open
++	bool am_codec;		// play demodulated AM through the codec line out
+ 	bool aprs_listen;	// a PCM decoder takes the FD6818's audio through the HR_C7000
+ } dm32_audio_state_t;
+ 
+ typedef struct {
+ 	bool fd6818_spk;	// the speaker plays the FD6818's audio (PTB15 at SPK_SOURCE_FD6818), else the codec
+-	bool fm_play;		// FM receive plays through the HR_C7000's FM playback (APRS listening, squelch open)
++	bool fm_play;		// analog receive monitors through the HR_C7000 while squelch is open
+ 	bool path_pin;		// PTB14's level
+ 	bool af_on;		// the FD6818's AF output on (only written in FM)
+ } dm32_audio_route_t;
+@@ -32,10 +33,11 @@ static inline dm32_audio_route_t dm32_audio_route(dm32_audio_state_t s, bool by_
+ {
+ 	// The FD6818's output is squelched noise while the squelch is closed: the speaker listens to it only while it is open
+ 	bool fm_open = s.fm && !s.transmitting && !s.pcm && s.rx_audio;
+-	bool analog = fm_open && !s.aprs_listen;
++	bool codec = s.aprs_listen || s.am_codec;
++	bool analog = fm_open && !codec;
+ 	return (dm32_audio_route_t){
+ 		.fd6818_spk = analog,
+-		.fm_play = fm_open && s.aprs_listen,
++		.fm_play = fm_open && codec,
+ 		.path_pin = by_mode ? !s.fm : !analog,
+ 		.af_on = !af_gated || !s.fm || s.aprs_listen || (!s.pcm && s.rx_audio),
+ 	};
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index fe4889a..4cee7d4 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -607,8 +607,8 @@ static bool rx(uint32_t hz, radio_bw_t bw, const subtone_t *tone)
+ 
+ #if CONFIG_AM_RX
+ // Air band AM (docs/spec/airband-and-broadcast.md 3.3, hardware-dm32.md 8.7): FM receive with the FD6818's AM set-up
+-// (its narrowest filter, the AF output on the AM demodulator, the gain loop). The speaker plays that output straight,
+-// as in FM receive (speaker_source); no sub-audio. The 108-136 MHz signal comes in through the VHF LNA
++// (its narrowest filter, the AF output on the AM demodulator, the gain loop). speaker_source routes the demodulated
++// audio to the speaker; no sub-audio. The 108-136 MHz signal comes in through the VHF LNA
+ static bool rx_am(uint32_t hz, radio_bw_t bw)
+ {
+ 	return rx_tune(hz, bw, NULL, true, false);
+@@ -901,6 +901,9 @@ static void speaker_source(void)
+ 	dm32_audio_route_t r = dm32_audio_route((dm32_audio_state_t){
+ 		.fm = mode == RADIO_MODE_FM, .transmitting = transmitting, .pcm = pcm_on, .rx_audio = rx_audio,
+ 		.aprs_listen = aprs_listen,
++#ifdef BOARD_VOLUME_HEADER
++		.am_codec = fd6818_am_on(&fd),
++#endif
+ 	}, BOARD_PATH_PIN_BY_MODE, BOARD_FM_AF_GATED);
+ 	bool gate = BOARD_FM_AF_GATED && fm_af_ready && !transmitting && fd.bus != NULL;
+ 	if (gate && !r.af_on) {
+@@ -1012,30 +1015,31 @@ static void vol_apply(void)
+ 	if (mode != RADIO_MODE_FM) {
+ 		return;		// DMR: 0x48 is the level into the HR_C7000's demodulator, the mode table's (DMR voice uses the line out)
+ 	}
+-	fd6818_write(&fd, 0x48, board_volume_fm(vol_step, aprs_listen));
++	// AM is demodulated in the RF chip and monitored through the codec. Give its input a fixed reference
++	// while the knob adjusts line out. A PCM listener retains its input calibration.
++	unsigned step = fd6818_am_on(&fd) && !aprs_listen ? RADIO_VOLUME_DEFAULT : vol_step;
++	fd6818_write(&fd, FD6818_REG_VOLUME, board_volume_fm(step, aprs_listen));
+ }
+ 
+ static void volume(uint8_t percent)
+ {
+-	unsigned step = (percent * RADIO_VOLUME_MAX + 50u) / 100u;
+-	if (step > RADIO_VOLUME_MAX) {
+-		step = RADIO_VOLUME_MAX;
+-	}
++	uint8_t step = radio_volume_step_of(percent);
+ 	if (volume_initialized && step == vol_step)
+ 		return;
+ 	volume_initialized = true;
+-	vol_step = (uint8_t)step;
++	vol_step = step;
+ 	if (step == 0) {
+ 		vol_muted = true;
+ 		audio(rx_audio);
+ 	}
+-	uint8_t code = hrc7000_dac_code(hrc7000_volume_db(step, RADIO_VOLUME_DEFAULT, RADIO_VOLUME_MAX, 12));
++	uint8_t code = hrc7000_dac_code(board_speaker_db(step));
+ 	if (fd.bus != NULL) {
+ 		hrc7000_set_dac_gain(&modem, code);
+ 	} else {
+ 		modem.dac_gain = code;	// before init(): its codec set-up writes the kept gain
+ 	}
+-	vol_apply();
++	if (!fd6818_am_on(&fd) || aprs_listen)
++		vol_apply();
+ 	if (vol_muted && step != 0) {
+ 		vol_muted = false;
+ 		audio(rx_audio);
+diff --git a/boards/dm36/tests/host.mk b/boards/dm36/tests/host.mk
+index 8cc7b13..e425d12 100644
+--- a/boards/dm36/tests/host.mk
++++ b/boards/dm36/tests/host.mk
+@@ -17,9 +17,9 @@ run-boards:: preflashTest
+ # Linux Clang can use its own linker when the system linker lacks the LLVM plugin.
+ DM36_TEST_LD := $(if $(and $(findstring clang,$(CC)),$(filter Linux,$(shell uname -s)),$(shell command -v ld.lld)),-fuse-ld=lld)
+ TESTS += receiveControlTest
+-receiveControlTest: $(HERE)receiveControlTest.c $(HERE)../../dm32/power_dm32.c $(HERE)../../dm32/radio_dm32.c \
++receiveControlTest: $(HERE)receiveControlTest.c $(HERE)../../dm32/power_dm32.c $(ROOT)/drivers/modem/hrc7000/hrc7000.c $(HERE)../../dm32/radio_dm32.c \
+ 		$(HERE)../../dm32/audio_route.h $(HERE)../pins.h $(HERE)../volume.h
+ 	$(CC) $(CFLAGS) -U__attribute__ -DCONFIG_VOX=0 -O2 -flto $(DM36_TEST_LD) \
+-		-I$(dir $<).. -I$(ROOT)/boards/dm32 -I$(ROOT)/hal -I$(ROOT)/platform/hrc7000 -o $@ $(wordlist 1,2,$^)
++		-I$(dir $<).. -I$(ROOT)/boards/dm32 -I$(ROOT)/hal -I$(ROOT)/platform/hrc7000 -o $@ $(wordlist 1,3,$^)
+ run-boards:: receiveControlTest
+ 	./receiveControlTest
+diff --git a/boards/dm36/tests/receiveControlTest.c b/boards/dm36/tests/receiveControlTest.c
+index 619084f..a509618 100644
+--- a/boards/dm36/tests/receiveControlTest.c
++++ b/boards/dm36/tests/receiveControlTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Run the board's mode switch with a beep completion injected immediately after the RF table writes register 0x47.
+ #include <assert.h>
+ #include <stdio.h>
+@@ -15,12 +16,23 @@ static uint32_t dac;
+ #define DAC_DATA_B dac
+ #include "../../dm32/radio_dm32.c"
+ 
+-static uint16_t af, adc;
+-static bool end_beep, amplifier;
+-static unsigned dac_writes;
+-void hrc7000_set_dac_gain(hrc7000_t *d, uint8_t code) { d->dac_gain = code; dac_writes++; }
+-uint8_t hrc7000_dac_code(int db) { return (uint8_t)db; }
+-int hrc7000_volume_db(unsigned step, unsigned def_step, unsigned steps, int top_db) { return (int)step; }
++#include "../bands.h"
++const board_t board = { .bands = bands, .band_count = sizeof(bands) / sizeof(bands[0]) };
++static const fd6818_variant_t variant = { .bw_fm_12k5 = 0x4048 };
++static uint32_t regs[0x600 / 4];
++static uint8_t buf[0xA00];
++static uint16_t af, adc, rf_volume;
++static bool end_beep, amplifier, source_pin;
++static unsigned rf_volume_writes;
++static uint8_t dac_register(void) { return buf[C7_CODEC + C7_CODEC_GCR_DACL]; }
++
++void fd6818_set_am(fd6818_t *d, bool am) { d->am = am; }
++void fd6818_set_freq(fd6818_t *d, uint32_t hz) {}
++void fd6818_set_bandwidth(fd6818_t *d, uint16_t bw) {}
++void fd6818_set_state(fd6818_t *d, uint16_t state) {}
++void fd6818_set_rx_tone(fd6818_t *d, fd6818_tone_t type, uint16_t value) {}
++bool fd6818_pll_locked(fd6818_t *d, uint32_t timeout_ms) { return true; }
++bool fd6818_receiving_at(const fd6818_t *d, uint32_t hz) { return true; }
+ 
+ void fd6818_set_mode(fd6818_t *dev, fd6818_mode_t next)
+ {
+@@ -36,14 +48,22 @@ void fd6818_set_mode(fd6818_t *dev, fd6818_mode_t next)
+ void fd6818_af_mute(fd6818_t *dev, bool mute) { af = mute ? 0x6042 : 0x6142; }
+ void fd6818_write(fd6818_t *dev, uint8_t reg, uint16_t val)
+ {
+-	assert(reg == 0x48 || (reg == FD_REG_RX_GATE && (val == FD_RX_GATE_OPEN || val == FD_RX_GATE_CLOSED)));
++	if (reg == FD6818_REG_VOLUME) {
++		rf_volume = val;
++		rf_volume_writes++;
++	} else {
++		assert(reg == FD_REG_RX_GATE && (val == FD_RX_GATE_OPEN || val == FD_RX_GATE_CLOSED));
++	}
+ }
+ void fd6818_rx_sleep(fd6818_t *dev, bool sleep, fd6818_mode_t m) {}
+-void hrc7000_fm_idle(hrc7000_t *d) {}
+-void hrc7000_dmr_enter(hrc7000_t *d, uint32_t bias, uint8_t gain) {}
+-void hrc7000_audio_bits(hrc7000_t *d, uint32_t set, uint32_t clear) {}
+ void hrc_audio_pcm_ring(hrc7000_t *d, bool on) {}
+-void hrc_pin_write(uint8_t pin, bool level) { if (pin == PIN_AMP_EN) amplifier = level; }
++void hrc_pin_write(uint8_t pin, bool level)
++{
++	if (pin == PIN_AMP_EN)
++		amplifier = level;
++	if (pin == PIN_SPK_SOURCE)
++		source_pin = level;
++}
+ void hrc_dac_b_power(bool on) {}
+ void hrc_dmr_enter(void) {}
+ void hrc_dmr_leave(void) {}
+@@ -169,8 +189,62 @@ static void test_dmr_amp_gate(void)
+ 	amp(AMP_BCAST, false);
+ }
+ 
++static void test_airband_and_voice_volume(void)
++{
++	set_mode(RADIO_MODE_FM);
++	volume(6);	// step 1
++	assert(rx_am(125000000u, RADIO_BW_12K5));
++	audio(true);
++	assert(amplifier && source_pin != SPK_SOURCE_FD6818 && (modem.audio_ctl & C7_AUDIO_FM_PLAY));
++	assert(rf_volume == board_volume_fm(RADIO_VOLUME_DEFAULT, false));
++	assert(dac_register() == 0x9F);
++	unsigned am_writes = rf_volume_writes;
++	volume(25);	// step 4 during reception
++	assert(am_writes == rf_volume_writes);
++	assert(dac_register() == 0x91 && rf_volume == board_volume_fm(RADIO_VOLUME_DEFAULT, false));
++	assert(rx_am(126000000u, RADIO_BW_12K5) && dac_register() == 0x91);
++	speaker_pcm(true);
++	assert(!(modem.audio_ctl & C7_AUDIO_FM_PLAY));
++	speaker_pcm(false);
++	assert((modem.audio_ctl & C7_AUDIO_FM_PLAY) && dac_register() == 0x91);
++	volume(0);
++	assert(!amplifier);
++	audio(false);
++	audio(true);
++	assert(!amplifier);
++	volume(1);
++	assert(amplifier && dac_register() == 0x9F);
++	assert(rx(145000000u, RADIO_BW_12K5, NULL));
++	assert(source_pin == SPK_SOURCE_FD6818 && !(modem.audio_ctl & C7_AUDIO_FM_PLAY));
++	assert(rf_volume == board_volume_fm(1, false));
++	audio(false);
++
++	// P25 plays through the PCM speaker while the RF front end is in digital mode.
++	set_mode(RADIO_MODE_DMR);
++	unsigned before = rf_volume_writes;
++	speaker_pcm(true);
++	int previous = HRC7000_DAC_MIN_DB - 1;
++	for (unsigned percent = 0; percent <= 100; percent++) {
++		uint8_t step = radio_volume_step_of(percent);
++		volume((uint8_t)percent);
++		assert(vol_step == step && amplifier == (step != 0));
++		assert(source_pin != SPK_SOURCE_FD6818 && rf_volume_writes == before);
++		uint8_t code = dac_register() & 63u;
++		int db = code <= 31 ? -(int)code : 64 - (int)code;
++		if (step && step != radio_volume_step_of(percent - 1)) {
++			assert(db > previous);
++			previous = db;
++		}
++		if (step == 1 || step == RADIO_VOLUME_DEFAULT || step == RADIO_VOLUME_MAX)
++			assert(db == (step == 1 ? -31 : step == RADIO_VOLUME_DEFAULT ? 0 : 12));
++	}
++	speaker_pcm(false);
++}
++
+ int main(void)
+ {
++	hrc7000_attach(&modem, regs, buf);
++	fd.variant = &variant;
+ 	test_mode_change();
+ 	test_aprs_receive_mute();
+ 	test_volume_knob();
+@@ -187,15 +261,15 @@ int main(void)
+ 	speaker_pcm(true);
+ 	amp(AMP_SIDE, true);
+ 	assert(!amplifier);
+-	unsigned before = dac_writes;
+-	volume(1); // Same hardware step as zero.
+-	assert(!amplifier && dac_writes == before);
++	volume(1); // The first audible step on the display.
++	assert(amplifier && dac_register() == 0x9F);
+ 	volume(50);
+-	assert(amplifier && dac_writes == before + 1);
++	assert(amplifier && dac_register() == 0x80);
+ 	amp(AMP_SIDE, false);
+ 	speaker_pcm(false);
+ 	audio(false);
+ 	assert(!amplifier);
+-	puts("receiveControlTest: mode change, APRS receive mute, volume knob and DMR amp gate passed");
++	test_airband_and_voice_volume();
++	puts("receiveControlTest: mode switching, AM monitor, digital speaker levels, APRS mute and DMR amp gate passed");
+ 	return 0;
+ }
+diff --git a/boards/dm36/volume.h b/boards/dm36/volume.h
+index c1e503a..67caf74 100644
+--- a/boards/dm36/volume.h
++++ b/boards/dm36/volume.h
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ #ifndef BOARD_VOLUME_H
+ #define BOARD_VOLUME_H
++#include "modem/hrc7000/hrc7000.h"
+ #include "radio/radio.h"	// RADIO_VOLUME_MAX
+ 
+ // The speaker uses fine gain at DAC 1 for quiet low steps. APRS keeps the DAC curve its decoder was tuned on.
+@@ -15,4 +17,14 @@ static uint16_t board_volume_fm(unsigned step, bool aprs)
+ 	// Hold the DAC at 1 and advance the measured AF fine gain (bits 9:4) from 3 to 63.
+ 	return (uint16_t)(0xB001u | ((3u + 4u * index) << 4));
+ }
++
++// The first audible step uses the DAC's full attenuation. The center and upper range keep their reference levels.
++static inline int board_speaker_db(unsigned step)
++{
++	if (step == 0)
++		return HRC7000_DAC_MIN_DB;
++	if (step < RADIO_VOLUME_DEFAULT)
++		return HRC7000_DAC_MIN_DB * (int)(RADIO_VOLUME_DEFAULT - step) / (RADIO_VOLUME_DEFAULT - 1);
++	return hrc7000_volume_db(step, RADIO_VOLUME_DEFAULT, RADIO_VOLUME_MAX, 12);
++}
+ #endif
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 8ecc2a9..8884678 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -11650,6 +11650,14 @@ uint8_t radio_volume_stored(uint8_t step)
+ 	return (uint8_t)(0x80u | ((step > RADIO_VOLUME_MAX ? RADIO_VOLUME_MAX : step) + 1u));
+ }
+ 
++// Filter ADC jitter within one percent, but pass both sides of mute and the upper endpoint immediately.
++static bool volume_changed(int previous, int value)
++{
++	int delta = value - previous;
++	return previous < 0 || delta >= 2 || delta <= -2 ||
++		(value != previous && (previous == 0 || value == 0 || value == 100));
++}
++
+ // Follow a volume knob the MCU reads (soft volume): pass changes of 2 % or more, and the ends exactly. A radio with
+ // no knob (volume() = -1) gets the stored step instead, and a knob radio the debug link's override
+ // (radio-features.md 4.2)
+@@ -11663,8 +11671,7 @@ static void follow_volume(radio_sm_t *sm)
+ 	if (v >= 0) {
+ 		// The knob's own position, with the same 2 % filter as the level below, in force or not: the UI shows the
+ 		// unlock hint when a held knob turns
+-		int dk = v - sm->knob_seen;
+-		if (sm->knob_seen < 0 || dk >= 2 || dk <= -2 || ((v == 0 || v == 100) && v != sm->knob_seen)) {
++		if (volume_changed(sm->knob_seen, v)) {
+ 			sm->knob_seen = (int16_t)v;
+ 			sm->view.volume_knob = (int8_t)v;
+ 			changed(sm);
+@@ -11689,8 +11696,7 @@ static void follow_volume(radio_sm_t *sm)
+ 		sm->view.volume_override = sm->vol_override;
+ 		changed(sm);
+ 	}
+-	int d = v - sm->volume_sent;
+-	if (sm->volume_sent < 0 || d >= 2 || d <= -2 || ((v == 0 || v == 100) && v != sm->volume_sent)) {
++	if (volume_changed(sm->volume_sent, v)) {
+ 		sm->volume_sent = (int16_t)v;
+ 		sm->view.volume = (int8_t)v;
+ 		changed(sm);
+diff --git a/docs/spec/hardware-dm36.md b/docs/spec/hardware-dm36.md
+index dff9ee0..c6ddaeb 100644
+--- a/docs/spec/hardware-dm36.md
++++ b/docs/spec/hardware-dm36.md
+@@ -88,6 +88,8 @@ On set-up B, airband entry writes bandwidth register 0x43 = 0x0048, then 0x47 =
+ 
+ PTB15 selects the audio source and PTB14 follows the radio mode. The FD6818 AF output is gated during FM receive. For direct analog speaker audio, FD6818 register 0x48 keeps its low nibble at 1 and advances bits 9–4 from 3 to 63 in increments of 4. All 16 settings produced increasing levels at the modem input in a receive-only bench sweep. When APRS takes that input, the firmware restores the APRS gain map. At step 0 the receive path keeps the speaker amplifier off, including when the APRS listener starts or stops with squelch open. DMR listening volume uses the HR_C7000 line-out gain and preserves the modem input level.
+ 
++Airband uses the FD6818 AM demodulator and the HR_C7000 monitor path. The RF chip feeds the monitor at the ordinary midrange AF setting. Opening squelch enables codec playback, and a PCM beep temporarily takes the speaker. The knob sets the codec line-out gain for AM and decoded speech, including P25. Step 1 requests −31 dB and step 8 requests 0 dB. Step 0 gates the amplifier. These settings have host register tests. Speaker loudness on the handset still needs a listening check.
++
+ ### 9.2 DMR receive hiss
+ 
+ In DMR the FD6818 AF output stays on because the modem demodulates it, and it also reaches the speaker amplifier after the volume control. With the amplifier on and no speech, the speaker line measured -55 dBFS. Muting the FD6818 AF output, or turning the amplifier off, brought it to the -97 dBFS floor. Cutting the codec output mid-call removed the voice but not the hiss. The board turns the amplifier off after six decoded voice frames whose peaks stay at or below 400, and back on at the first louder frame. The decoder's silent frames peak at 10–72. The gate applies only while DMR receive audio alone holds the amplifier.
+diff --git a/docs/user/23-radios.md b/docs/user/23-radios.md
+index afef2d8..65fd720 100644
+--- a/docs/user/23-radios.md
++++ b/docs/user/23-radios.md
+@@ -803,7 +803,7 @@ models it covers.
+ | Anytone AT-D868UV / AT-D878UV / AT-D878UVII Plus, BTECH DMR-6X2, Alinco DJ-MD5, Radioddity GD-AT10G | In progress ([#291](https://github.com/radiofoundry/radiofoundry/pull/291)). A new platform (GD32F30x) and a new DMR chip (SCT3258, which runs the vocoder itself), so it starts the Anytone family ([hardware-anytone.md](../spec/hardware-anytone.md)). |
+ | Radioddity GD-77, TYT MD-760, GD-77S, Baofeng DM-1801 v1 / DM-860, RD-5R | In progress ([#111](https://github.com/radiofoundry/radiofoundry/pull/111)). A new platform: a different MCU (NXP MK22FN512), the same HR_C6000 and AT1846S, a 128x64 mono LCD. A DM-1801 bought new today is not v1, and the look-alike DR-1801 is unrelated. |
+ | Radioddity GD-88 | In progress ([#132](https://github.com/radiofoundry/radiofoundry/pull/132)). Dual receiver on the HR_C7000 platform (chip count not confirmed yet); should reuse much of the DM-32UV port. |
+-| Baofeng DM-36 | In progress ([#607](https://github.com/radiofoundry/radiofoundry/pull/607)). Built on the DM-32UV's platform: FM, the display, keys and programming run; DMR voice on air and power levels open. |
++| Baofeng DM-36 | The volume knob controls airband AM and decoded P25 voice during reception. The first audible step is 1. Step 0 mutes the speaker. In progress ([#607](https://github.com/radiofoundry/radiofoundry/pull/607)). Built on the DM-32UV's platform: FM, the display, keys and programming run; DMR voice on air and power levels open. |
+ | Anytone AT-D578UV (mobile) | In progress ([#291](https://github.com/radiofoundry/radiofoundry/pull/291)). The 878's chips in a mobile, with a mid-run MCU change: two platforms ([hardware-anytone.md](../spec/hardware-anytone.md)). |
+ | Radioddity DB40-D, Kydera CDR-700UV (mobile) | Planned. Hardware needed. Two HR_C7000-class processors (A and B), like the GD-88, so it follows the GD-88 port. |
+ | TYT MD-2017 / Retevis RT82 | Planned. The DM-1701's STM32 and HR_C6000 pair with two receivers, so it should reuse the STM32F4 platform. The hardware can receive two channels at once. |
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 93becb1..563fc3c 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -5805,6 +5805,12 @@ static void test_soft_volume(void)
+ 	vol_knob = 31;
+ 	run(100);
+ 	CHECK(sm.view.volume_knob == 30);
++	vol_knob = 0;
++	run(100);
++	CHECK(vol_last == 0 && sm.view.volume_knob == 0);
++	vol_knob = 1;
++	run(100);
++	CHECK(vol_last == 1 && sm.view.volume_knob == 1);
+ 	vol_knob = 90;
+ 	run(100);
+ 	CHECK(debuglink_radio_feature_op(DL_OP_VOLUME, (const uint8_t[]){ 0 }, 1) == DL_ST_OK);
