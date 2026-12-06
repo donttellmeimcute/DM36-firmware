@@ -93,6 +93,9 @@ jobs:
             LICENSES/
             docs/dm36.md
             docs/dm36-bluetooth.md
+            docs/monitor-scan.md
+            docs/monitor-scan-cw.md
+            docs/cw-envelope.md
           if-no-files-found: error
 
   release:
