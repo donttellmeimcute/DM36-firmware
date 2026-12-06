@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (c) 2026 lyra XE1POC -->
+
 # Monitor Scan y Morse en el DM-32UV
 
 ## Qué permite la placa
@@ -34,19 +37,23 @@ adyacentes en una carga de 50 Ω.
 
 ## Instalación y compilación
 
-En **Custom Modes** del flasher elige **Monitor Scan**, **CW** o ambos.
-La release incluye esas combinaciones con los modos digitales de Full,
-Multimode y DMR + FM. El flasher ofrece compilar localmente las demás
-combinaciones. Los tres perfiles estándar dejan ambos módulos apagados.
+Los perfiles estándar Full, Multimode y DMR + FM incluyen **Frequency Scan**
+(**Escaneo cercano** en español) y **Morse**. Frequency Scan usa el motor
+Monitor Scan descrito arriba: barrido por pasos y clasificación de señales.
+No requiere una compilación personalizada. En el DM36 se conservan las
+[rutas y limitaciones de su placa](dm36.md).
 
 ```sh
 python3 tools/build_current.py --monitor-cw-tests-only
-python3 tools/build_current.py --tree build/monitor-cw --with monitor-scan --with cw
+python3 tools/build_current.py --tree build/monitor-cw
+python3 tools/build_current.py --tree build/without-tools --without monitor-scan --without cw
 ```
 
-`MONITOR_SCAN` y `CW` son opciones independientes. Los perfiles Full,
-Multimode y DMR + FM las dejan desactivadas por defecto. El manifiesto
-declara qué módulos conoce la compilación y cuáles trae habilitados.
+`MONITOR_SCAN` y `CW` son opciones independientes, activadas por defecto.
+`--without monitor-scan` y `--without cw` permiten excluirlas de manera
+explícita. Los comandos anteriores con `--with monitor-scan` o `--with cw`
+siguen siendo válidos. El manifiesto declara qué módulos conoce la
+compilación y cuáles trae habilitados.
 Monitor Scan y la práctica Morse usan ajustes de sesión. Los canales que se
 guardan usan los tipos y el indicador RX Only del codeplug existente.
 

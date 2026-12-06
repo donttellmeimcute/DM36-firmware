@@ -1,4 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 lyra XE1POC
 import importlib.util
+import io
+from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -23,6 +27,54 @@ class BuildTreeGuards(unittest.TestCase):
                 run.assert_not_called()
             self.assertEqual(existing.read_text(encoding='utf-8'), 'keep this file')
             self.assertFalse((tree / '.git').exists())
+
+
+class StandardReceiveTools(unittest.TestCase):
+    def build_command(self, *arguments):
+        with patch('sys.argv', ['build_current.py', '--board', 'dm36', *arguments]), \
+                patch.object(build_current, 'check_monitor_cw'), \
+                patch.object(build_current, 'prepare') as prepare, \
+                patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
+                patch.object(build_current, 'run') as run:
+            build_current.main()
+        self.assertEqual(run.call_count, 1)
+        return run.call_args.args, prepare.call_args.args
+
+    def test_every_standard_preset_has_frequency_scan_and_morse(self):
+        for variant in build_current.RELEASE_VARIANTS:
+            with self.subTest(variant=variant):
+                command, prepare = self.build_command('--variant', variant)
+                self.assertIn('RFOUNDRY_PRESET=' + variant, command)
+                self.assertIn('CONFIG_MONITOR_SCAN=y', command)
+                self.assertIn('CONFIG_CW=y', command)
+                self.assertIn('CONFIG_SATELLITE_TLE=n', command)
+                self.assertEqual(prepare[1], variant == 'full')
+
+    def test_explicit_opt_outs_are_independent(self):
+        for module, config, other in (
+                ('monitor-scan', 'MONITOR_SCAN', 'CW'), ('cw', 'CW', 'MONITOR_SCAN')):
+            with self.subTest(module=module):
+                command, _ = self.build_command('--without', module)
+                self.assertIn('RFOUNDRY_PRESET=custom', command)
+                self.assertIn('CONFIG_' + config + '=n', command)
+                self.assertIn('CONFIG_' + other + '=y', command)
+        command, _ = self.build_command('--without', 'monitor-scan', '--without', 'cw')
+        self.assertIn('CONFIG_MONITOR_SCAN=n', command)
+        self.assertIn('CONFIG_CW=n', command)
+
+    def test_existing_explicit_with_options_remain_compatible(self):
+        command, _ = self.build_command('--with', 'monitor-scan', '--with', 'cw')
+        self.assertIn('CONFIG_MONITOR_SCAN=y', command)
+        self.assertIn('CONFIG_CW=y', command)
+
+    def test_conflicting_options_fail_before_preparing_a_tree(self):
+        with patch('sys.argv', ['build_current.py', '--with', 'cw', '--without', 'cw']), \
+                patch.object(build_current, 'prepare') as prepare, \
+                redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                build_current.main()
+        self.assertEqual(error.exception.code, 2)
+        prepare.assert_not_called()
 
 
 if __name__ == '__main__':

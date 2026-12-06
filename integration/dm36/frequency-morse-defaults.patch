@@ -1,0 +1,19 @@
+diff --git a/boards/dm36/config.mk b/boards/dm36/config.mk
+--- a/boards/dm36/config.mk
++++ b/boards/dm36/config.mk
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 lyra XE1POC (changes)
+ # USRP's 8 kHz 16-bit PCM (128 kbit/s plus headers) doesn't fit the 115200 baud host port, the radio's only IP link
+ # (PPP, ppp.md 6): on the bench 81 of 180 frames of a call got out
+ CONFIG_NET_USRP ?= n
+@@ -18,5 +19,8 @@
+ 
+ CONFIG_RX_EXT_ON ?= y
+ CONFIG_BT_MODULE_TRANSPORT ?= $(CONFIG_HOSTLINK)
++# Standard receive discovery, carrier-envelope Morse and local/FM Morse tools.
++CONFIG_MONITOR_SCAN ?= y
++CONFIG_CW ?= y
+ 
+ include boards/dm32/config.mk

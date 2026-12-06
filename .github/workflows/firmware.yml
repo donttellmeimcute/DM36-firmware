@@ -38,11 +38,11 @@ jobs:
         run: python3 tools/build_current.py --board dm36 --jobs 4
       - name: Check the DMR and FM preset
         run: python3 tools/build_current.py --board dm36 --tree build/dm36-lean --variant dmr-fm --jobs 4
-      - name: Check optional Monitor Scan
+      - name: Check Frequency Scan and Morse opt-outs
         run: |
           make -C build/dm36 -j4 BOARD=dm36 CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
-            BUILD=build/dm36-monitor CONFIG_DSTAR=y CONFIG_M17=y CONFIG_MDC1200=y \
-            CONFIG_MONITOR_SCAN=y CONFIG_NET_HTTP=n CONFIG_SFR=n all stack-check
+            BUILD=build/dm36-no-receive-tools CONFIG_DSTAR=y CONFIG_M17=y CONFIG_MDC1200=y \
+            CONFIG_MONITOR_SCAN=n CONFIG_CW=n CONFIG_NET_HTTP=n CONFIG_SFR=n all stack-check
       - name: Build with Bluetooth disabled
         run: |
           make -C build/dm36 -j4 BOARD=dm36 CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
@@ -62,6 +62,7 @@ jobs:
           tests="txBandsTest preflashTest receiveControlTest audioRouteTest fd6818Test cpsFastTest
             radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar dstarTxEqTest uiSignalToolsTest
             keyassignTest uiFlowTest uiFlowTestDstar settingsTest gfxTest gfxTestZh dmrCallTest radioCoreTest radioCoreTestMonitor
+            radioCoreTestCw radioCoreTestMonitorCw
             radioFeaturesTest radioFeaturesTestNoDual radioListenBandsTest radioListenBandsTestMonitor
             t3AccessTest t3MsTest t3PduTest hrc7000DmrTest hrc7000DmrTestSplit
             atmoduleTest moduleUartTest hostlinkBtTest uiFlowTestBt tftpTest cpsTest pppTest"
@@ -133,7 +134,9 @@ jobs:
 
           Corrige el inicio de transmisión DMR Tier III: usa el slot y el ID asignados al sistema, conserva la sincronización con la estación y evita la activación de repetidor convencional después de una concesión. Incluye pruebas de regresión de acceso, asignación de canal y sincronización del módem.
 
-          El escáner VFO recorre las bandas de recepción habilitadas, permite límites entre bandas y salta los huecos. Con RX past bands activo puede barrer de 16 a 1120 MHz como recepción experimental; conserva las rutas AM y FM de radiodifusión al cruzarlas. La transmisión mantiene sus bandas anteriores. Monitor Scan sigue siendo una opción de compilación separada.
+          El escáner VFO recorre las bandas de recepción habilitadas, permite límites entre bandas y salta los huecos. Con RX past bands activo puede barrer de 16 a 1120 MHz como recepción experimental; conserva las rutas AM y FM de radiodifusión al cruzarlas. La transmisión mantiene sus bandas anteriores.
+
+          Frequency Scan (Escaneo cercano) y Morse se incluyen en los perfiles estándar. Frequency Scan busca señales por pasos de frecuencia y RSSI, prueba los decodificadores disponibles, permite escuchar y guardar referencias RX Only. No es un contador instantáneo de frecuencia. Morse incluye lectura experimental de envolvente RF, práctica local y envío de tonos sobre FM en canales TX permitidos. Las rutas de recepción y envío necesitan comprobación en un DM36 físico.
 
           Añade transporte Bluetooth para datos y CPS: Settings → Connections → Host port → Bluetooth. El arranque conserva Cable como opción de recuperación; el menú muestra el estado real del módulo. Usa el servicio BLE FFE1, notificaciones FFE2 y escritura FFE3. La instalación de firmware sigue usando cable. El audio de auriculares y el PTT Bluetooth aún requieren completar y comprobar la ruta de hardware; esta versión no los anuncia como funcionales.
 

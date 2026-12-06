@@ -25,8 +25,10 @@ RELEASE_VARIANTS = ('full', 'multimode', 'dmr-fm')
 OPTIONAL_MODULES = {
 	'aprs': 'APRS', 'dstar': 'DSTAR', 'm17': 'M17', 'mdc1200': 'MDC1200',
 	'nxdn': 'NXDN', 'p25': 'P25', 'rssi-graph': 'RSSI_GRAPH', 'ysf': 'YSF',
+	'monitor-scan': 'MONITOR_SCAN', 'cw': 'CW',
 }
 EXPERIMENTAL_MODULES = {'monitor-scan': 'MONITOR_SCAN', 'cw': 'CW', 'satellite': 'SATELLITE_TLE'}
+DEFAULT_RECEIVE_TOOLS = frozenset(('monitor-scan', 'cw'))
 PATCHES = (
 	'base.patch', 'channel-aes-ysf.patch', 'vfo-rx-bands.patch', 'ysf-tx-pcm.patch',
 	'ysf-vfo-identity.patch',
@@ -351,6 +353,10 @@ def prepare(tree, dstar=False, board='dm32'):
 	if board == 'dm36':
 		# UART3 Bluetooth data transport; explicit runtime selection, cable at every boot.
 		run('git', 'apply', '--binary', ROOT / 'integration/dm36/bluetooth-data.patch', cwd=tree)
+		# Frequency discovery and Morse are available in standard builds; explicit overrides remain supported.
+		run('git', 'apply', '--binary', ROOT / 'integration/dm36/frequency-morse-defaults.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'frequency-scan-morse-ui.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-docs.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
@@ -383,8 +389,8 @@ def main():
 	ap.add_argument('--without', action='append', choices=OPTIONAL_MODULES, default=[], metavar='MODULE',
 	                help='omit a module (repeatable): ' + ', '.join(OPTIONAL_MODULES))
 	ap.add_argument('--with', dest='with_modules', action='append', choices=EXPERIMENTAL_MODULES, default=[],
-	                metavar='EXPERIMENTAL_MODULE',
-	                help='enable an experimental module (repeatable): ' + ', '.join(EXPERIMENTAL_MODULES))
+	                metavar='MODULE',
+	                help='include a module (repeatable; monitor-scan and cw are standard): ' + ', '.join(EXPERIMENTAL_MODULES))
 	ap.add_argument('--dstar', action=argparse.BooleanOptionalAction, default=True,
 	                help='build experimental D-STAR DV for the VFO and stored channels (RF unverified)')
 	ap.add_argument('--no-m17', action='store_true', help='build with CONFIG_M17=n (M17 voice; Codec 2 real time on the MCU unverified)')
@@ -396,6 +402,9 @@ def main():
 	args = ap.parse_args()
 	if args.bench_tx_1p25m and args.board != 'dm32':
 		ap.error('--bench-tx-1p25m requires --board dm32')
+	conflicting = set(args.with_modules) & set(args.without)
+	if conflicting:
+		ap.error('choose either --with or --without for: ' + ', '.join(sorted(conflicting)))
 	check_monitor_cw()
 	if args.monitor_cw_tests_only:
 		return
@@ -428,7 +437,9 @@ def main():
 	options['M17'] = 'n' if 'm17' in disabled else 'y'
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
 	options['DSTAR'] = 'y' if dstar else 'n'
-	options.update({name: 'y' if key in args.with_modules else 'n' for key, name in EXPERIMENTAL_MODULES.items()})
+	options.update({name: 'y' if key in args.with_modules or
+	                (key in DEFAULT_RECEIVE_TOOLS and key not in disabled) else 'n'
+	                for key, name in EXPERIMENTAL_MODULES.items()})
 	run('make', '-j%d' % args.jobs, 'BOARD=' + args.board, 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, 'all', 'stack-check', cwd=tree)

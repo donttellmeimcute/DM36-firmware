@@ -9,6 +9,23 @@ Port experimental del firmware multimodo de **lyra XE1POC** para el **Baofeng DM
 - [Avisos de licencia y créditos de RadioFoundry](integration/dm36).
 - [Documentación original del DM-32UV](https://github.com/donttellmeimcute/DM32-nxdn-p25).
 
+## Escaneo cercano y Morse
+
+Los perfiles estándar **Full, Multimode y DMR + FM** incluyen **Tools → Frequency Scan**
+(**Herramientas → Escaneo cercano** en español) y **Tools → Morse**. También se encuentran desde
+la búsqueda de Home y desde **Quick → Signals**.
+
+Frequency Scan busca señales por pasos de frecuencia y RSSI, prueba los decodificadores disponibles
+y permite mantener una frecuencia para escucharla, continuar o guardar una referencia RX Only.
+Con **RX past bands** activo usa los intervalos RX habilitados, incluida la cobertura experimental
+de 16 a 1120 MHz. El tiempo de detección depende del paso y de la duración de la señal; esta ruta
+es un barrido del receptor, no un contador instantáneo de banda ancha.
+
+Morse incluye lectura experimental de envolvente RF, práctica en el altavoz y envío de tonos
+sobre FM en canales que permitan transmitir. El lector de envolvente no decodifica el tono de
+una portadora FM continua. La sensibilidad, la temporización RF y el audio de esta compilación
+siguen pendientes de comprobación física. Consulta las [notas del DM36](docs/dm36.md).
+
 ## Tono D-STAR y pantalla
 
 En **Settings → Talk & listen → D-STAR TX tone**, **Normal** conserva el sonido anterior,
