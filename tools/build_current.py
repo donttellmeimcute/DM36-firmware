@@ -344,6 +344,10 @@ def prepare(tree, dstar=False, board='dm32'):
 	run('git', 'apply', '--binary', PATCH_DIR / 'tier3-grant-parameters.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'tier3-access-alignment.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'tier3-send-completion.patch', cwd=tree)
+	# Sweep every enabled receive band while retaining the selected raster and analog receive routes.
+	run('git', 'apply', '--binary', PATCH_DIR / 'scanner-all-rx-bands.patch', cwd=tree)
+	if board == 'dm36':
+		run('git', 'apply', '--binary', ROOT / 'integration/dm36/monitor-scan-pll.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 

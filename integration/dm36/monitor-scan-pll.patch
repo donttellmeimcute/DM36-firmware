@@ -1,0 +1,105 @@
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -10255,6 +10255,9 @@
+ 	if (sm->view.am_unavailable)
+ 		st.rssi_dbm = 0;
+ #endif
++	// An unlocked synthesizer has no usable RF reading, even when the search threshold is below its RSSI sentinel.
++	if (st.rx_unlocked)
++		st.rssi_dbm = 0;
+ 	if (scan->state == MC_HELD) {
+ 		if (scan->cfg.auto_resume) {
+ 			bool present = st.rssi_dbm < 0 && st.rssi_dbm >= scan->cfg.threshold;
+@@ -10272,7 +10275,7 @@
+ 		if (now_ms - sm->monitor_clock >= 100u && scan->mode != MC_UNKNOWN && scan->mode != MC_FM &&
+ 		    scan->mode != MC_CW) {
+ 			sm->monitor_clock = now_ms;
+-			if (monitor_evidence(sm, &st, now_ms) != MC_UNKNOWN)
++			if (!st.rx_unlocked && monitor_evidence(sm, &st, now_ms) != MC_UNKNOWN)
+ 				changed(sm);
+ 		}
+ 		return;
+@@ -10282,7 +10285,7 @@
+ 	struct mc_sample sample = { .tune_id = scan->tune_id, .rssi = st.rssi_dbm, .valid = st.rssi_dbm < 0 };
+ 	if (scan->state == MC_VERIFY && sm->monitor_probe < MONITOR_PROBES &&
+ 	    now_ms - sm->monitor_probe_ms >= MONITOR_SETTLE_MS) {
+-		sample.evidence = monitor_evidence(sm, &st, now_ms);
++		sample.evidence = st.rx_unlocked ? MC_UNKNOWN : monitor_evidence(sm, &st, now_ms);
+ 		if (sample.evidence != MC_UNKNOWN) {
+ 			if (!mc_match(&scan->cfg, sample.evidence)) {
+ 				monitor_command(sm, RADIO_MONITOR_SKIP, now_ms);
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13540,6 +13540,62 @@
+ 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
+ }
+ 
++static void test_monitor_pll_unlock(void)
++{
++	setup_codeplug();
++	start();
++	const struct mc_cfg cfg = { .lo = 146625000, .hi = 146650000, .step = 12500,
++		.threshold = -150, .filter = MC_ANALOG, .probe_mask = 1u << MC_FM, .auto_resume = true };
++	// A failed PLL check reports -140 dBm. Even a lower threshold must not turn that sentinel into RF activity.
++	hw.st.rssi_dbm = -140;
++	hw.st.noise = UINT8_MAX;
++	hw.st.rx_unlocked = true;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	run(110);
++	CHECK(hw.rx_hz == cfg.lo + cfg.step && sm.view.monitor_scan.state != MC_VERIFY);
++	CHECK(sm.view.monitor_scan.mode == MC_UNKNOWN && scan_hw_rx_only);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++
++	hw.st.rx_unlocked = false;
++	hw.st.rssi_dbm = -70;
++	hw.st.noise = 20;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	run(400);
++	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.mode == MC_FM && hw.audio);
++	int receives = hw.rx_calls;
++	hw.st.rx_unlocked = true;
++	hw.st.rssi_dbm = -140;
++	hw.st.noise = UINT8_MAX;
++	run(30);
++	CHECK(!hw.audio);
++	run(1700);
++	CHECK(hw.rx_calls > receives && sm.view.monitor_scan.state != MC_HELD);
++	CHECK(hw.tx_calls == 0 && sim.tx_begins == 0 && scan_hw_rx_only);
++	hw.st.rx_unlocked = false;
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	CHECK(!scan_hw_rx_only);
++
++	// A buffered modem frame after lock is lost cannot turn the preceding valid RSSI peak into a new hit.
++	struct mc_cfg digital = cfg;
++	digital.filter = MC_DIGITAL;
++	digital.probe_mask = 1u << MC_DMR;
++	digital.threshold = -90;
++	hw.st.rssi_dbm = -71;
++	CHECK(radio_sm_monitor_start(&sm, &digital, now));
++	run(90);
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
++	hw.st.rx_unlocked = true;
++	hw.st.rssi_dbm = -140;
++	uint8_t lc[9];
++	mk_lc(lc, true, 334, 334001);
++	burst_lc(lc, 7, false);
++	run(65);
++	CHECK(sm.view.monitor_scan.state != MC_HELD && sm.view.monitor_scan.mode == MC_UNKNOWN);
++	CHECK(hw.tx_calls == 0 && sim.tx_begins == 0 && scan_hw_rx_only);
++	hw.st.rx_unlocked = false;
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++}
++
+ static void test_monitor_scan(void)
+ {
+ 	setup_codeplug();
+@@ -13903,6 +13959,7 @@
+ 	test_startup();
+ #if CONFIG_MONITOR_SCAN
+ 	test_monitor_scan();
++	test_monitor_pll_unlock();
+ 	test_monitor_repeater_voice_without_lc();
+ 	test_monitor_control();
+ #if CONFIG_P25 || CONFIG_NXDN || CONFIG_M17 || CONFIG_DSTAR

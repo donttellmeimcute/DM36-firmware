@@ -38,6 +38,11 @@ jobs:
         run: python3 tools/build_current.py --board dm36 --jobs 4
       - name: Check the DMR and FM preset
         run: python3 tools/build_current.py --board dm36 --tree build/dm36-lean --variant dmr-fm --jobs 4
+      - name: Check optional Monitor Scan
+        run: |
+          make -C build/dm36 -j4 BOARD=dm36 CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
+            BUILD=build/dm36-monitor CONFIG_DSTAR=y CONFIG_M17=y CONFIG_MDC1200=y \
+            CONFIG_MONITOR_SCAN=y CONFIG_NET_HTTP=n CONFIG_SFR=n all stack-check
       - name: Build D-STAR with transmit EQ disabled
         run: |
           make -C build/dm36 -j4 BOARD=dm36 CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
@@ -51,7 +56,8 @@ jobs:
           cd build/dm36/tests/host
           tests="txBandsTest preflashTest receiveControlTest audioRouteTest fd6818Test cpsFastTest
             radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar dstarTxEqTest uiSignalToolsTest
-            keyassignTest uiFlowTest uiFlowTestDstar settingsTest gfxTest gfxTestZh dmrCallTest radioCoreTest radioFeaturesTest
+            keyassignTest uiFlowTest uiFlowTestDstar settingsTest gfxTest gfxTestZh dmrCallTest radioCoreTest radioCoreTestMonitor
+            radioFeaturesTest radioFeaturesTestNoDual radioListenBandsTest radioListenBandsTestMonitor
             t3AccessTest t3MsTest t3PduTest hrc7000DmrTest hrc7000DmrTestSplit"
           make -j4 check-run $tests
           for t in $tests; do
@@ -119,6 +125,8 @@ jobs:
           Incluye tono TX D-STAR seleccionable (Normal, Low cut y Bright) y tema Black/orange. Normal conserva el audio anterior; los otros perfiles reducen graves antes del codificador. La preferencia se guarda y se aplica en la siguiente transmisión. La comparación de audio con receptores Icom sigue pendiente.
 
           Corrige el inicio de transmisión DMR Tier III: usa el slot y el ID asignados al sistema, conserva la sincronización con la estación y evita la activación de repetidor convencional después de una concesión. Incluye pruebas de regresión de acceso, asignación de canal y sincronización del módem.
+
+          El escáner VFO recorre las bandas de recepción habilitadas, permite límites entre bandas y salta los huecos. Con RX past bands activo puede barrer de 16 a 1120 MHz como recepción experimental; conserva las rutas AM y FM de radiodifusión al cruzarlas. La transmisión mantiene sus bandas anteriores. Monitor Scan sigue siendo una opción de compilación separada.
 
           Pendientes las pruebas de encendido, audio y RF en un radio físico. Conserva respaldos de las memorias de programa y datos. [Flasher web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/) · [Notas de la placa](https://github.com/donttellmeimcute/DM36-firmware/blob/main/docs/dm36.md).
           NOTES
