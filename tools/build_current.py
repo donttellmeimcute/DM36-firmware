@@ -340,6 +340,10 @@ def prepare(tree, dstar=False, board='dm32'):
 		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-tx-eq.patch', cwd=tree)
 	if board == 'dm36':
 		run('git', 'apply', '--binary', '-C0', ROOT / 'integration/dm36/receive-audio-and-lock.patch', cwd=tree)
+	# Tier III: the engine owns the grant's slot, base-station timing, and effective system ID.
+	run('git', 'apply', '--binary', PATCH_DIR / 'tier3-grant-parameters.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'tier3-access-alignment.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'tier3-send-completion.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 

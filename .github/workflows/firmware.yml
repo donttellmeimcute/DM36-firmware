@@ -51,7 +51,8 @@ jobs:
           cd build/dm36/tests/host
           tests="txBandsTest preflashTest receiveControlTest audioRouteTest fd6818Test cpsFastTest
             radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar dstarTxEqTest uiSignalToolsTest
-            keyassignTest uiFlowTest uiFlowTestDstar settingsTest gfxTest gfxTestZh dmrCallTest radioCoreTest radioFeaturesTest"
+            keyassignTest uiFlowTest uiFlowTestDstar settingsTest gfxTest gfxTestZh dmrCallTest radioCoreTest radioFeaturesTest
+            t3AccessTest t3MsTest t3PduTest hrc7000DmrTest hrc7000DmrTestSplit"
           make -j4 check-run $tests
           for t in $tests; do
             ./"$t"
@@ -116,6 +117,8 @@ jobs:
           Admite los códecs de fábrica DM36.NRFB.01.015, .020 y .026 desde el respaldo del propio radio. Cada versión conserva su perfil y sus comprobaciones SHA-256. Las herramientas y el flasher reubican las tablas de la .026 dentro de la memoria reservada. Las pruebas de software cubren los tres perfiles y se validó además el respaldo real .015 proporcionado.
 
           Incluye tono TX D-STAR seleccionable (Normal, Low cut y Bright) y tema Black/orange. Normal conserva el audio anterior; los otros perfiles reducen graves antes del codificador. La preferencia se guarda y se aplica en la siguiente transmisión. La comparación de audio con receptores Icom sigue pendiente.
+
+          Corrige el inicio de transmisión DMR Tier III: usa el slot y el ID asignados al sistema, conserva la sincronización con la estación y evita la activación de repetidor convencional después de una concesión. Incluye pruebas de regresión de acceso, asignación de canal y sincronización del módem.
 
           Pendientes las pruebas de encendido, audio y RF en un radio físico. Conserva respaldos de las memorias de programa y datos. [Flasher web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/) · [Notas de la placa](https://github.com/donttellmeimcute/DM36-firmware/blob/main/docs/dm36.md).
           NOTES
