@@ -62,7 +62,7 @@ jobs:
           tests="txBandsTest preflashTest receiveControlTest audioRouteTest fd6818Test cpsFastTest
             radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar dstarTxEqTest uiSignalToolsTest
             keyassignTest uiFlowTest uiFlowTestDstar settingsTest gfxTest gfxTestZh dmrCallTest radioCoreTest radioCoreTestMonitor
-            radioCoreTestCw radioCoreTestMonitorCw
+            radioCoreTestCw radioCoreTestMonitorCw radioCoreTestCwAprs cwAudioTest hrc7000FmRxTest
             radioFeaturesTest radioFeaturesTestNoDual radioListenBandsTest radioListenBandsTestMonitor
             t3AccessTest t3MsTest t3PduTest hrc7000DmrTest hrc7000DmrTestSplit
             atmoduleTest moduleUartTest hostlinkBtTest uiFlowTestBt tftpTest cpsTest pppTest"
@@ -70,6 +70,7 @@ jobs:
           for t in $tests; do
             ./"$t"
           done
+          python3 cwRequestTest.py --sanitize
           make check-classic-ui
           cd ../..
           python3 tools/i18n.py --check --allow-pending

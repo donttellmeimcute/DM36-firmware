@@ -21,10 +21,20 @@ Con **RX past bands** activo usa los intervalos RX habilitados, incluida la cobe
 de 16 a 1120 MHz. El tiempo de detección depende del paso y de la duración de la señal; esta ruta
 es un barrido del receptor, no un contador instantáneo de banda ancha.
 
-Morse incluye lectura experimental de envolvente RF, práctica en el altavoz y envío de tonos
-sobre FM en canales que permitan transmitir. El lector de envolvente no decodifica el tono de
-una portadora FM continua. La sensibilidad, la temporización RF y el audio de esta compilación
-siguen pendientes de comprobación física. Consulta las [notas del DM36](docs/dm36.md).
+Morse decodifica tonos sobre una portadora FM continua con **RX source → FM audio**
+(**Entrada RX → Audio FM**), la fuente predeterminada. Acepta tonos de **400 a 1000 Hz**;
+configura **Speed** (**Velocidad**) a la misma velocidad del transmisor, entre **5 y 40 WPM**.
+La velocidad no se detecta automáticamente. Selecciona **RF envelope** (**Envolvente RF**)
+para una portadora que se encienda y apague con los puntos y rayas. La herramienta también
+incluye práctica en el altavoz y envío explícito de tonos sobre FM en canales que permitan TX.
+Consulta el [procedimiento para recibir Morse](docs/cw-envelope.md).
+
+La corrección no se ha probado en un DM36 físico. Sensibilidad, temporización RF y niveles
+de audio siguen pendientes de medición. Consulta las [notas del DM36](docs/dm36.md).
+
+Menú Morse generado por el simulador del firmware:
+
+![Morse](docs/ui/morse.png)
 
 ## Tono D-STAR y pantalla
 

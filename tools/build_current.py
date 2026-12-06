@@ -357,6 +357,12 @@ def prepare(tree, dstar=False, board='dm32'):
 		run('git', 'apply', '--binary', ROOT / 'integration/dm36/frequency-morse-defaults.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'frequency-scan-morse-ui.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-docs.patch', cwd=tree)
+	# Receive Morse tones on FM even when APRS is omitted, with PCM discontinuity reporting.
+	platform_patch = 'morse-fm-rx-platform.patch' if board == 'dm36' else 'morse-fm-rx-platform-dm32.patch'
+	run('git', 'apply', '--binary', PATCH_DIR / platform_patch, cwd=tree)
+	for patch in ('morse-audio-dsp.patch', 'morse-audio-receive.patch', 'morse-rx-source-ui.patch',
+	              'morse-request-test.patch'):
+		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
