@@ -328,6 +328,10 @@ def prepare(tree, dstar=False, board='dm32'):
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	if board == 'dm36':
 		run('git', 'apply', '--binary', '-C2', DM36_PATCH, cwd=tree)
+		# Verified NRFB.01.015 program-flash codec, alongside the original .020 profile.
+		run('git', 'apply', '--binary', ROOT / 'integration/dm36/stock-015.patch', cwd=tree)
+		# .026 tables are relocated into the same reserved window using the flasher's checked map.
+		run('git', 'apply', '--binary', ROOT / 'integration/dm36/stock-026.patch', cwd=tree)
 		# Includes Spencer Fowler N4NQV's RadioFoundry 108d464b fix for fast simplex replies.
 		run('git', 'apply', '--binary', '-C1', ROOT / 'integration/dm36/receiver-controls.patch', cwd=tree)
 	# Shared appearance and microphone controls, after the board's wiring and calibration overlays.
