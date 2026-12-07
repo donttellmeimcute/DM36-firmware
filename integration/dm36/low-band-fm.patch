@@ -1,0 +1,159 @@
+diff --git a/boards/dm36/bands.h b/boards/dm36/bands.h
+index 0d3d64e..6eca6c0 100644
+--- a/boards/dm36/bands.h
++++ b/boards/dm36/bands.h
+@@ -1,7 +1,13 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // PA select pins are specified; calibration and safe RF output remain unverified.
+-enum { BCAST_BAND = 3 + CONFIG_AM_RX };
++enum {
++	LOW_FM_BAND = 3 + CONFIG_AM_RX,
++	BCAST_BAND = LOW_FM_BAND + CONFIG_FM,
++	LOW_FM_MIN_HZ = 66000000,
++	LOW_FM_MAX_HZ = 88000000,
++};
+ static const band_t bands[] = {
+ 	{ 136000000, 174000000, true },
+ 	{ 400000000, 470000000, true },
+@@ -9,11 +15,15 @@ static const band_t bands[] = {
+ #if CONFIG_AM_RX
+ 	{ 108000000, 136000000, false },
+ #endif
++#if CONFIG_FM
++	[LOW_FM_BAND] = { LOW_FM_MIN_HZ, LOW_FM_MAX_HZ, false },
++#define BOARD_NFM_BAND LOW_FM_BAND
++#endif
+ #if CONFIG_BCAST_FM
+-	{ 65000000, 108000000, false },
++	[BCAST_BAND] = { CONFIG_FM ? LOW_FM_MAX_HZ + 1u : 65000000u, 108000000, false },
+ #endif
+ #if CONFIG_RX_EXT
+-	{ 16000000, 65000000, false },
++	{ 16000000, CONFIG_FM ? LOW_FM_MIN_HZ - 1u : 65000000u, false },
+ 	{ 174000000, 400000000, false },
+ 	{ 480000000, 1120000000, false },
+ #endif
+diff --git a/boards/dm36/tests/host.mk b/boards/dm36/tests/host.mk
+index e425d12..a3eeb55 100644
+--- a/boards/dm36/tests/host.mk
++++ b/boards/dm36/tests/host.mk
+@@ -18,7 +18,7 @@ run-boards:: preflashTest
+ DM36_TEST_LD := $(if $(and $(findstring clang,$(CC)),$(filter Linux,$(shell uname -s)),$(shell command -v ld.lld)),-fuse-ld=lld)
+ TESTS += receiveControlTest
+ receiveControlTest: $(HERE)receiveControlTest.c $(HERE)../../dm32/power_dm32.c $(ROOT)/drivers/modem/hrc7000/hrc7000.c $(HERE)../../dm32/radio_dm32.c \
+-		$(HERE)../../dm32/audio_route.h $(HERE)../pins.h $(HERE)../volume.h
++		$(HERE)../../dm32/audio_route.h $(HERE)../bands.h $(HERE)../pins.h $(HERE)../volume.h
+ 	$(CC) $(CFLAGS) -U__attribute__ -DCONFIG_VOX=0 -O2 -flto $(DM36_TEST_LD) \
+ 		-I$(dir $<).. -I$(ROOT)/boards/dm32 -I$(ROOT)/hal -I$(ROOT)/platform/hrc7000 -o $@ $(wordlist 1,3,$^)
+ run-boards:: receiveControlTest
+diff --git a/boards/dm36/tests/receiveControlTest.c b/boards/dm36/tests/receiveControlTest.c
+index a509618..b25e9d5 100644
+--- a/boards/dm36/tests/receiveControlTest.c
++++ b/boards/dm36/tests/receiveControlTest.c
+@@ -17,18 +17,22 @@ static uint32_t dac;
+ #include "../../dm32/radio_dm32.c"
+ 
+ #include "../bands.h"
+-const board_t board = { .bands = bands, .band_count = sizeof(bands) / sizeof(bands[0]) };
+-static const fd6818_variant_t variant = { .bw_fm_12k5 = 0x4048 };
++const board_t board = {
++	.bands = bands, .band_count = sizeof(bands) / sizeof(bands[0]), .nfm_rx_band = &bands[BOARD_NFM_BAND],
++};
++static const fd6818_variant_t variant = { .bw_fm_12k5 = 0x3048, .bw_fm_25k = 0x3028 };
+ static uint32_t regs[0x600 / 4];
+ static uint8_t buf[0xA00];
+ static uint16_t af, adc, rf_volume;
++static uint32_t tuned_hz;
++static uint16_t tuned_bw;
+ static bool end_beep, amplifier, source_pin;
+ static unsigned rf_volume_writes;
+ static uint8_t dac_register(void) { return buf[C7_CODEC + C7_CODEC_GCR_DACL]; }
+ 
+ void fd6818_set_am(fd6818_t *d, bool am) { d->am = am; }
+-void fd6818_set_freq(fd6818_t *d, uint32_t hz) {}
+-void fd6818_set_bandwidth(fd6818_t *d, uint16_t bw) {}
++void fd6818_set_freq(fd6818_t *d, uint32_t hz) { tuned_hz = hz; }
++void fd6818_set_bandwidth(fd6818_t *d, uint16_t bw) { tuned_bw = bw; }
+ void fd6818_set_state(fd6818_t *d, uint16_t state) {}
+ void fd6818_set_rx_tone(fd6818_t *d, fd6818_tone_t type, uint16_t value) {}
+ bool fd6818_pll_locked(fd6818_t *d, uint32_t timeout_ms) { return true; }
+@@ -241,6 +245,18 @@ static void test_airband_and_voice_volume(void)
+ 	speaker_pcm(false);
+ }
+ 
++static void test_low_band_fm(void)
++{
++	set_mode(RADIO_MODE_FM);
++	assert(rx(66000000u, RADIO_BW_12K5, NULL));
++	assert(tuned_hz == 66000000u && tuned_bw == variant.bw_fm_12k5);
++	assert(rx(88000000u, RADIO_BW_25K, NULL));
++	assert(tuned_hz == 88000000u && tuned_bw == variant.bw_fm_25k);
++	assert(!rx_am(70125000u, RADIO_BW_12K5));
++	set_mode(RADIO_MODE_DMR);
++	assert(!rx(70125000u, RADIO_BW_12K5, NULL));
++}
++
+ int main(void)
+ {
+ 	hrc7000_attach(&modem, regs, buf);
+@@ -270,6 +286,7 @@ int main(void)
+ 	audio(false);
+ 	assert(!amplifier);
+ 	test_airband_and_voice_volume();
++	test_low_band_fm();
+ 	puts("receiveControlTest: mode switching, AM monitor, digital speaker levels, APRS mute and DMR amp gate passed");
+ 	return 0;
+ }
+diff --git a/boards/dm36/tests/txBandsTest.c b/boards/dm36/tests/txBandsTest.c
+index ab3b38f..720d795 100644
+--- a/boards/dm36/tests/txBandsTest.c
++++ b/boards/dm36/tests/txBandsTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ #include <assert.h>
+ #include <stdio.h>
+ #include "board.h"
+@@ -15,11 +16,13 @@ _Static_assert(PIN_ENC_A == 0x27 && PIN_ENC_B == 0x26, "Channel encoder inputs")
+ _Static_assert(PIN_LCD_RESET == 0x42 && PIN_LCD_RD == 0x46 && PIN_KEY_ROW0 == 0x47, "Shared LCD bus");
+ #define CONFIG_AM_RX 1
+ #define CONFIG_BCAST_FM 1
++#define CONFIG_FM 1
+ #define CONFIG_RX_EXT 1
+ #include "../bands.h"
+ static bool rx_ext_on;
+ const board_t board = {
+ 	.bands = bands, .band_count = sizeof bands / sizeof bands[0],
++	.nfm_rx_band = &bands[BOARD_NFM_BAND], .bcast_rx_band = &bands[BCAST_BAND],
+ 	.rx_ext_count = 3, .rx_ext_on = &rx_ext_on,
+ };
+ // Transmit only inside the two rated bands (hardware-dm36.md 8), edges included; never in the receive-only bands
+@@ -35,6 +38,12 @@ int main(void)
+ 	unsigned checks = 0;
+ 	for (unsigned ext = 0; ext < 2; ext++) {
+ 		board_rx_ext_set(ext != 0);
++		assert(board_nfm_rx_only(66000000u) && board_nfm_rx_only(70125000u) && board_nfm_rx_only(88000000u));
++		assert(!board_nfm_rx_only(65999999u) && !board_nfm_rx_only(88000001u));
++		assert(board_in_band(66000000u, false) && board_in_band(88000000u, false));
++		assert(board_in_band(65999999u, false) == (ext != 0));
++		assert(!board_in_band(66000000u, true) && !board_in_band(88000000u, true));
++		assert(board.bcast_rx_band->lo_hz == 88000001u && board.bcast_rx_band->hi_hz == 108000000u);
+ 		const uint32_t upper[] = { 512000000u, 769000000u, 851012500u, 1120000000u };
+ 		for (unsigned i = 0; i < sizeof upper / sizeof upper[0]; i++) {
+ 			assert(board_in_band(upper[i], false) == (ext != 0));
+diff --git a/docs/spec/hardware-dm36.md b/docs/spec/hardware-dm36.md
+index c6ddaeb..7b0357c 100644
+--- a/docs/spec/hardware-dm36.md
++++ b/docs/spec/hardware-dm36.md
+@@ -110,6 +110,8 @@ The board uses nine points from sweeps of the volume knob to interpolate its pos
+ 
+ The receiver uses PTA25 and PTA26 for the control bus and an active-low enable on PTA29.
+ 
++The low-band allocation from 66 through 88 MHz uses the FD6818B channel receiver in FM at a channel width of 12.5 or 25 kHz. Broadcast FM starts above 88 MHz. Both allocations are receive-only.
++
+ ## 10. Data flash
+ 
+ The owner's 16 MiB SPI NOR reported JEDEC ID 85 20 18. Populated stock ranges extended through 0x6E7FFF.
