@@ -234,7 +234,7 @@ def prepare(tree, dstar=False, board='dm32'):
 	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-color-startup-image.patch', cwd=tree)
 	if dstar:
 		run('git', 'apply', '--binary', PATCH_DIR / 'issue117-dstar-mic-gain-tests-docs.patch', cwd=tree)
-	for name in RELEASE_VARIANTS[1:]:
+	for name in (*RELEASE_VARIANTS[1:], 'satellite'):
 		shutil.copyfile(VARIANT_DIR / (name + '.mk'), tree / 'config/variants' / (name + '.mk'))
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue120-module-config.patch', cwd=tree)
 	for header in ('monitor_cw.h', 'monitor_session.h'):

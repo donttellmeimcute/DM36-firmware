@@ -36,6 +36,11 @@ jobs:
           toolchain/bin/csky-elf-gcc --version
       - name: Build DM36 firmware
         run: python3 tools/build_current.py --board dm36 --jobs 4
+      - name: Build the Satellite Tracking preset
+        run: |
+          make -C build/dm36 -j4 BOARD=dm36 VARIANT=satellite \
+            CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" GITVERSION="${GITHUB_SHA:0:8}" GITDIRTY= \
+            RFOUNDRY_GIT_TIME="$(git show -s --format=%ct "$GITHUB_SHA")" all stack-check
       - name: Check the DMR and FM preset
         run: python3 tools/build_current.py --board dm36 --tree build/dm36-lean --variant dmr-fm --jobs 4
       - name: Check Frequency Scan and Morse opt-outs
@@ -65,12 +70,14 @@ jobs:
             radioCoreTestCw radioCoreTestMonitorCw radioCoreTestCwAprs cwAudioTest hrc7000FmRxTest
             radioFeaturesTest radioFeaturesTestNoDual radioListenBandsTest radioListenBandsTestMonitor
             t3AccessTest t3MsTest t3PduTest hrc7000DmrTest hrc7000DmrTestSplit
-            atmoduleTest moduleUartTest hostlinkBtTest uiFlowTestBt tftpTest cpsTest pppTest"
+            atmoduleTest moduleUartTest hostlinkBtTest uiFlowTestBt tftpTest cpsTest pppTest
+            satelliteStoreTest satelliteChannelsTest satelliteOrbitTest satelliteServiceTest"
           make -j4 check-run $tests
           for t in $tests; do
             ./"$t"
           done
           python3 cwRequestTest.py --sanitize
+          python3 satelliteTleTest.py
           make check-classic-ui
           cd ../..
           python3 tools/i18n.py --check --allow-pending
@@ -81,6 +88,18 @@ jobs:
           export MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf- CONFIG_M17=y CONFIG_MDC1200=y CONFIG_DSTAR=y"
           git fetch --no-tags --depth=1 "$GITHUB_WORKSPACE" "$GITHUB_SHA"
           python3 tools/release.py --board dm36 --version "bringup-${GITHUB_SHA:0:8}" --git "$GITHUB_SHA"
+          MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
+            python3 tools/release.py --board dm36 --variant satellite --version "bringup-${GITHUB_SHA:0:8}" --git "$GITHUB_SHA"
+          python3 - "dist/rfoundry-dm36-satellite-bringup-${GITHUB_SHA:0:8}.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as manifest:
+              release = json.load(manifest)
+          enabled = set(release["features"].split(","))
+          if not {"SATELLITE_TLE", "DMR", "FM", "P25", "NXDN", "YSF"} <= enabled or {"DSTAR", "M17"} & enabled:
+              raise SystemExit("Satellite Tracking preset has the wrong features")
+          PY
           (cd dist && sha256sum --check SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
@@ -143,6 +162,8 @@ jobs:
           Frequency Scan (Escaneo cercano) y Morse se incluyen en los perfiles estándar. Frequency Scan busca señales por pasos de frecuencia y RSSI, prueba los decodificadores disponibles, permite escuchar y guardar referencias RX Only. No es un contador instantáneo de frecuencia. Morse usa Audio FM por defecto para decodificar tonos recibidos sobre una portadora FM continua; Entrada RX permite seleccionar Envolvente RF para portadoras pulsadas. Conserva la práctica local y el envío de tonos sobre FM en canales TX permitidos. Las rutas de recepción y envío necesitan comprobación en un DM36 físico.
 
           Añade transporte Bluetooth para datos y CPS: Settings → Connections → Host port → Bluetooth. El arranque conserva Cable como opción de recuperación; el menú muestra el estado real del módulo. Usa el servicio BLE FFE1, notificaciones FFE2 y escritura FFE3. La instalación de firmware sigue usando cable. El audio de auriculares y el PTT Bluetooth aún requieren completar y comprobar la ruta de hardware; esta versión no los anuncia como funcionales.
+
+          La imagen `satellite` ofrece Herramientas → Satélite, predicción de pases y compensación Doppler. Incluye FM, DMR, P25, NXDN y YSF. El perfil Full ofrece D-STAR y M17.
 
           Pendientes las pruebas de encendido, audio y RF en un radio físico. Conserva respaldos de las memorias de programa y datos. [Flasher web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/) · [Notas de la placa](https://github.com/donttellmeimcute/DM36-firmware/blob/main/docs/dm36.md).
           NOTES
