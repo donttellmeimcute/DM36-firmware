@@ -410,11 +410,19 @@ def main():
 	                help='build experimental D-STAR DV for the VFO and stored channels (RF unverified)')
 	ap.add_argument('--no-m17', action='store_true', help='build with CONFIG_M17=n (M17 voice; Codec 2 real time on the MCU unverified)')
 	ap.add_argument('--no-mdc1200', action='store_true', help='build with CONFIG_MDC1200=n (MDC-1200 ID on FM channels)')
+	ap.add_argument('--p25-phase2', action='store_true',
+	                help='enable experimental P25 Phase 2 trunked voice')
+	ap.add_argument('--p25-phase2-calibration', type=Path, metavar='FILE',
+	                help='measured per-board RF profiles for Phase 2 transmit')
 	ap.add_argument('--bench-tx-1p25m', action='store_true',
 	                help='write the 220–230 MHz bench build with a separate name and output directory')
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
 	args = ap.parse_args()
+	if args.p25_phase2_calibration and not args.p25_phase2:
+		ap.error('--p25-phase2-calibration requires --p25-phase2')
+	if args.p25_phase2 and 'p25' in args.without:
+		ap.error('--p25-phase2 requires P25')
 	if args.bench_tx_1p25m and args.board != 'dm32':
 		ap.error('--bench-tx-1p25m requires --board dm32')
 	conflicting = set(args.with_modules) & set(args.without)
@@ -423,7 +431,10 @@ def main():
 	check_monitor_cw()
 	if args.monitor_cw_tests_only:
 		return
-	tree = (args.tree or ROOT / 'build' / ('current' if args.board == 'dm32' else args.board)).resolve()
+	default_tree = 'current' if args.board == 'dm32' else args.board
+	if args.p25_phase2:
+		default_tree += '-p25-phase2'
+	tree = (args.tree or ROOT / 'build' / default_tree).resolve()
 	disabled = set(args.without)
 	if not args.dstar or args.variant != 'full' or 'p25' in disabled:
 		disabled.add('dstar')
@@ -431,22 +442,36 @@ def main():
 		disabled.update(('dstar', 'm17'))
 	if args.no_m17 or args.variant != 'full' or {'p25', 'nxdn', 'ysf'} <= disabled:
 		disabled.add('m17')
+	if args.p25_phase2 and args.board == 'dm36':
+		disabled.add('m17')  # The Phase 2 buffers and M17 together exceed this board's RAM.
 	if args.no_mdc1200 or 'aprs' in disabled:
 		disabled.add('mdc1200')
 	dstar = 'dstar' not in disabled
 	prepare(tree, dstar, args.board)
+	if args.p25_phase2:
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2.patch', cwd=tree)
+		if args.p25_phase2_calibration:
+			from p25_phase2_profiles import write_profiles
+			try:
+				write_profiles(tree, args.board, args.p25_phase2_calibration)
+			except (KeyError, OSError, TypeError, ValueError) as error:
+				ap.error(str(error))
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
+	p25_phase2_options = ()
+	if args.p25_phase2:
+		version += '-p25p2'
+		p25_phase2_options = ('CONFIG_P25=y', 'CONFIG_P25_TRUNK=y', 'CONFIG_DMR_REPLAY=n', 'CONFIG_AIR_RAW=n')
 	# Reserve more main RAM for the private D-STAR build while keeping the host link and APRS enabled.
-	dstar_options = ('CONFIG_NET_HTTP=n', 'CONFIG_SFR=n') if dstar or 'satellite' in args.with_modules else ()
+	dstar_options = ('CONFIG_NET_HTTP=n', 'CONFIG_SFR=n') if dstar or 'satellite' in args.with_modules or args.p25_phase2 else ()
 	variant = ('VARIANT=' + args.variant,) if args.variant != 'full' else ()
 	bench_options = ()
 	if args.bench_tx_1p25m:
 		variant_suffix = '' if args.variant == 'full' else '-' + args.variant
 		bench_options = (f'BUILD=build/dm32{variant_suffix}-bench-1p25m',)
 		version += '-bench-1p25m'
-	custom = args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options
+	custom = args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options or args.p25_phase2
 	preset = 'custom' if custom else args.variant
 	options = {name: 'n' for key, name in OPTIONAL_MODULES.items() if key in disabled}
 	options['M17'] = 'n' if 'm17' in disabled else 'y'
@@ -457,7 +482,7 @@ def main():
 	                for key, name in EXPERIMENTAL_MODULES.items()})
 	run('make', '-j%d' % args.jobs, 'BOARD=' + args.board, 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options,
-	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, 'all', 'stack-check', cwd=tree)
+	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options, 'all', 'stack-check', cwd=tree)
 
 
 if __name__ == '__main__':
