@@ -52,6 +52,15 @@ jobs:
             --board dm36 --git "$GITHUB_SHA"
           (cd dist && sha256sum --check SHA256SUMS)
 
+      - name: Test P25 Phase 2 grants and receive acquisition
+        working-directory: build/p25-phase2/tests/host
+        run: |
+          make -j4 p25TrunkTest radioCoreTestP25T phase2ReceiveGateTest hrc7000AirTest
+          ./p25TrunkTest
+          ./radioCoreTestP25T
+          ./phase2ReceiveGateTest
+          ./hrc7000AirTest
+
       - name: Keep experimental P25 Phase 2 artifact
         uses: actions/upload-artifact@v4
         with:

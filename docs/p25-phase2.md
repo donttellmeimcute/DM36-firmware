@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (c) 2026 lyra XE1POC -->
 # P25 Phase 2 (TDMA)
 
 ## Experimental radio build
@@ -24,6 +26,53 @@ ID. The profile is a JSON object keyed by board name, with a list of entries con
 `power`, `gain_q12` and five ascending `drive` values starting at zero. These values come from measurements of
 the uplink modulation and power envelope. The radio checks the profile against the granted frequency, power level
 and factory calibration before opening the transmit path. Field interoperability remains experimental.
+
+## Control channel is visible, but there is no voice
+
+Receiving a NAC and showing `Control` does not prove that a Phase 2 voice channel has been acquired. The radio
+must first receive a usable channel identifier, the network identity, and a grant for a group it follows. It then
+tunes to the voice carrier and slot, acquires TDMA synchronization, and checks the call before opening audio.
+
+Use a new test system to rule out a guessed channel plan without changing a working codeplug:
+
+1. Confirm that the installed firmware version ends in `-p25p2`. The ordinary Full image does not contain this
+   receiver, even though its CPS can store TDMA identifier plans.
+2. Enter the site's known control channel in **Control channels**. Voice carriers belong there only when the
+   site also uses them as alternate control channels.
+3. Leave **Channel plan** empty and **Use only the channel plan entered here** off for the first test. Enable
+   **Listen only** on the system. Create a `P25T` channel linked to it, enable **Follow every group of the system**
+   on that channel, and select it on the radio.
+4. Keep the radio on that channel long enough to receive the network status and identifier broadcasts. WACN and
+   System ID must be learned as well as NAC; signal strength alone does not establish them.
+5. Observe whether a voice grant changes the receive frequency. A retune without audio is a different failure
+   from remaining on the control frequency. Record the firmware version and the screen during an active call.
+
+An **Identifier** is a band-plan number, from 0 through 15, carried in a channel grant. It is not an arbitrary row
+number for a voice frequency. Its base frequency, spacing, channel type, and slot count must match the site's
+announced plan. The receiver divides a TDMA channel number by the slot count to find the carrier and uses the
+remainder to select the slot. Enabling **TDMA** and setting **Slots per carrier** to `2` cannot repair a wrong
+identifier or base frequency. Programmed identifier rows intentionally take precedence over received updates,
+even with **Use only the channel plan entered here** off.
+
+The control frequency and a list of voice frequencies are insufficient to reconstruct the site's identifiers.
+Use a verified control-channel decode or a scanner's band-plan display when a manual plan is necessary.
+
+### Why there is no ordinary Phase 2 simplex channel
+
+The current radio implementation starts Phase 2 voice reception from a trunked grant. A conventional `P25`
+channel selects the Phase 1 receiver. Manually tuning a voice frequency does not provide the Phase 2 receiver
+with the network identity and slot it normally obtains from trunking. A standalone diagnostic receiver would
+need explicit WACN, System ID, NAC, and slot settings; this build does not expose that mode.
+
+The receive-acquisition regression tests include entering an ongoing call after its PTT header. A matching clear
+Group Voice Channel User message keeps the follower on the granted channel while it waits for the complete ESS.
+Audio remains muted until the existing call and encryption checks pass. Host tests exercise signaling, samples,
+and audio routing; reception on a live site still requires a physical radio test.
+
+The discriminator tap also keeps a continuous sample clock across intact receive buffers. Interrupt-latency
+variation within the provider's existing time-accuracy limit does not restart Phase 2 acquisition. Missing
+buffers, overruns, invalid hardware halves, and capture restarts still produce discontinuities; a timed read
+does not combine samples from opposite sides of such a gap.
 
 ## Initial modem assessment
 
@@ -121,6 +170,10 @@ Host tests:
 
 ## Build
 
-`CONFIG_P25_PHASE2` (default on, needs `CONFIG_P25_TRUNK`) adds `core/p25p2` to the image. Nothing on the radio
-calls it, because there is no physical layer, so the linker drops it. The image is the same size with the switch on
-or off (466,576 / 466,588 bytes, alignment only).
+`--p25-phase2` applies the Phase 2 radio overlay and its receive-acquisition fixes after the shared firmware
+patches. It includes `core/p25p2`, the trunk follower integration, and the HR_C7000 discriminator tap. The build
+requires P25 trunking and uses separate RAM for the Phase 1 engine while the AMBE vocoder receives Phase 2 voice.
+
+The firmware workflow runs `p25TrunkTest`, `radioCoreTestP25T`, `phase2ReceiveGateTest`, and `hrc7000AirTest`
+against this prepared Phase 2 tree before publishing its artifact. The ordinary firmware's tests alone do not
+exercise the Phase 2 overlay.
