@@ -37,6 +37,9 @@ jobs:
       - name: Build DM36 firmware
         run: python3 tools/build_current.py --board dm36 --jobs 4
 
+      - name: Check Phase 2 release packaging
+        run: python3 -m unittest discover -s tests -p test_package_p25_phase2.py
+
       - name: Build and package experimental P25 Phase 2
         run: |
           TREE=build/p25-phase2
@@ -45,6 +48,8 @@ jobs:
           cd "$TREE"
           export MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf- RFOUNDRY_PRESET=custom CONFIG_P25=y CONFIG_P25_TRUNK=y CONFIG_DMR_REPLAY=n CONFIG_AIR_RAW=n CONFIG_NET_HTTP=n CONFIG_SFR=n CONFIG_DSTAR=y CONFIG_M17=n CONFIG_MDC1200=y CONFIG_MONITOR_SCAN=y CONFIG_CW=y CONFIG_SATELLITE_TLE=n"
           python3 tools/release.py --board dm36 --version "${GITHUB_SHA:0:8}-p25p2" --git "$GITHUB_SHA"
+          python3 "$GITHUB_WORKSPACE/tools/package_p25_phase2.py" --source dist --out dist \
+            --board dm36 --git "$GITHUB_SHA"
           (cd dist && sha256sum --check SHA256SUMS)
 
       - name: Keep experimental P25 Phase 2 artifact
@@ -123,10 +128,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: dm36-bringup-no-codec
           path: package
+      - uses: actions/download-artifact@v4
+        with:
+          name: p25-phase2-dm36
+          path: phase2
       - name: Publish the DM-36 bench image
         env:
           GH_TOKEN: ${{ github.token }}
@@ -135,19 +145,25 @@ jobs:
         run: |
           set -euo pipefail
           tag="dm36-bringup-${GITHUB_SHA:0:8}"
-          if gh release view "$tag" >/dev/null; then
-            echo "Release $tag already exists"
-            exit 0
-          fi
           dist=package/build/dm36/dist
           (cd "$dist" && sha256sum --check SHA256SUMS)
           cp "$dist"/rfoundry-*.bin "$dist"/rfoundry-*.json "$dist"/SHA256SUMS package/
+          python3 tools/package_p25_phase2.py --source phase2 --out package \
+            --board dm36 --git "$GITHUB_SHA"
+          (cd package && sha256sum --check SHA256SUMS)
           archive="Baofeng-DM36-bringup-${GITHUB_SHA:0:8}.zip"
           (cd package && python3 -m zipfile -c "../$archive" LICENSE LICENSES integration docs SHA256SUMS rfoundry-*.bin rfoundry-*.json)
+          if gh release view "$tag" >/dev/null; then
+            gh release upload "$tag" --clobber \
+              "$archive" package/SHA256SUMS package/rfoundry-*.bin package/rfoundry-*.json
+            exit 0
+          fi
           gh release create "$tag" --target "$GITHUB_SHA" --prerelease \
             --title "Baofeng DM-36 · Experimental" --notes-file - \
             "$archive" package/SHA256SUMS package/rfoundry-*.bin package/rfoundry-*.json <<'NOTES'
           Compilación experimental de lyra XE1POC para el Baofeng DM-36 con placa DM36-C7000-V2.0. Basada en el trabajo de Joshua Fuller y RadioFoundry. Incluye la imagen sin AMBE, su manifiesto, licencias y sumas SHA-256.
+
+          Incluye la imagen P25 Phase 2 experimental (-p25p2), seleccionada por defecto en el flasher. Recibe llamadas de grupo sin cifrar en canales P25T. Su TX requiere una compilación con calibración RF medida. Esta imagen omite M17 y la repetición de llamadas DMR para ajustar la RAM; la imagen Full anterior se conserva entre los archivos de la versión. La interoperabilidad RF sigue siendo experimental.
 
           Admite los códecs de fábrica DM36.NRFB.01.015, .020 y .026 desde el respaldo del propio radio. Cada versión conserva su perfil y sus comprobaciones SHA-256. Las herramientas y el flasher reubican las tablas de la .026 dentro de la memoria reservada. Las pruebas de software cubren los tres perfiles y se validó además el respaldo real .015 proporcionado.
 

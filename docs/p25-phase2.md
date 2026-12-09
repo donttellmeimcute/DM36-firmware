@@ -8,7 +8,10 @@ Build from a Linux checkout with the C-SKY toolchain installed.
 python3 tools/build_current.py --board dm36 --p25-phase2
 ```
 
-The firmware workflow also publishes the `p25-phase2-dm36` test artifact with its manifest and checksums.
+The firmware workflow publishes the `p25-phase2-dm36` artifact and the matching `*-p25p2.bin` / `*.json`
+release assets with checksums. Their manifest uses variant `p25-phase2` and feature `P25_PHASE2`.
+The web flasher selects this experimental image by default; the standard Full image remains available
+for M17 and DMR call replay. Release packaging does not change the firmware binary.
 
 In the codeplug editor, create a P25 trunked system with its control frequencies and add a `P25T` channel for the
 test talkgroup. Start with the system set to listen only. Select the stored channel from the radio's zone. The radio
