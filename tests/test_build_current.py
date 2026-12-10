@@ -37,10 +37,13 @@ class StandardReceiveTools(unittest.TestCase):
                 patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
                 patch.object(build_current, 'run') as run:
             build_current.main()
-        self.assertEqual(run.call_count, 2)
-        apply_ui, make = [call.args for call in run.call_args_list]
+        self.assertEqual(run.call_count, 3)
+        apply_ui, sync_catalogs, make = [call.args for call in run.call_args_list]
         self.assertEqual(apply_ui[:3], ('git', 'apply', '--binary'))
         self.assertEqual(apply_ui[3].name, 'ui-bubble-palettes.patch')
+        self.assertEqual(sync_catalogs[0], 'python3')
+        self.assertEqual(sync_catalogs[1].name, 'i18n.py')
+        self.assertEqual(sync_catalogs[2], '--sync')
         self.assertEqual(make[0], 'make')
         return run.call_args.args, prepare.call_args.args
 
