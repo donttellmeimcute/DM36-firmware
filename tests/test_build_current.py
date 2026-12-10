@@ -37,10 +37,11 @@ class StandardReceiveTools(unittest.TestCase):
                 patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
                 patch.object(build_current, 'run') as run:
             build_current.main()
-        self.assertEqual(run.call_count, 3)
-        apply_ui, sync_catalogs, make = [call.args for call in run.call_args_list]
-        self.assertEqual(apply_ui[:3], ('git', 'apply', '--binary'))
-        self.assertEqual(apply_ui[3].name, 'ui-bubble-palettes.patch')
+        self.assertEqual(run.call_count, 4)
+        apply_ui, apply_startup, sync_catalogs, make = [call.args for call in run.call_args_list]
+        for apply, name in ((apply_ui, 'ui-bubble-palettes.patch'), (apply_startup, 'startup-cat.patch')):
+            self.assertEqual(apply[:3], ('git', 'apply', '--binary'))
+            self.assertEqual(apply[3].name, name)
         self.assertEqual(sync_catalogs[0], 'python3')
         self.assertEqual(sync_catalogs[1].name, 'i18n.py')
         self.assertEqual(sync_catalogs[2], '--sync')
