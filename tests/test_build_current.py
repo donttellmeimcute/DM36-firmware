@@ -37,7 +37,11 @@ class StandardReceiveTools(unittest.TestCase):
                 patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
                 patch.object(build_current, 'run') as run:
             build_current.main()
-        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_count, 2)
+        apply_ui, make = [call.args for call in run.call_args_list]
+        self.assertEqual(apply_ui[:3], ('git', 'apply', '--binary'))
+        self.assertEqual(apply_ui[3].name, 'ui-bubble-palettes.patch')
+        self.assertEqual(make[0], 'make')
         return run.call_args.args, prepare.call_args.args
 
     def test_every_standard_preset_has_frequency_scan_and_morse(self):

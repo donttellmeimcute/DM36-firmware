@@ -39,6 +39,10 @@ Menú Morse generado por el simulador del firmware:
 
 ## Tono D-STAR y pantalla
 
+**Burbujas rosa** es el estilo visual predeterminado. En **Ajustes › Pantalla › Estilo visual** hay nueve
+paletas de burbujas más y se pueden elegir los diseños anteriores. RadioFoundry y Factory Classic usan rosa
+con el tema predeterminado. Noche, Alto contraste y Negro/naranja siguen disponibles como temas de pantalla.
+
 En **Settings → Talk & listen → D-STAR TX tone**, **Normal** conserva el sonido anterior,
 **Low cut** reduce los graves y **Bright** ofrece una reducción mayor. La selección se guarda
 y se aplica en la siguiente pulsación de PTT. **Mic gain** sigue controlando el nivel.
