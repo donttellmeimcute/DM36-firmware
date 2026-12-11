@@ -10,6 +10,15 @@ Port experimental del firmware multimodo de **lyra XE1POC** para el **Baofeng DM
 - [Avisos de licencia y créditos de RadioFoundry](integration/dm36).
 - [Documentación original del DM-32UV](https://github.com/donttellmeimcute/DM32-nxdn-p25).
 
+## Talk Around y acceso directo al VFO
+
+En **Ajustes → Teclas**, puedes asignar **Modo directo (Talk Around)** a la pulsación corta
+o larga de una tecla programable. En un canal convencional FM o DMR con desplazamiento,
+transmite en la frecuencia de recepción. Pulsa la tecla otra vez para recuperar el desplazamiento.
+
+Mantén pulsado **Back** para ir al VFO que ya tienes configurado en el radio.
+La pulsación corta sigue retrocediendo en los menús.
+
 ## Escaneo cercano y Morse
 
 Los perfiles estándar **Full, Multimode y DMR + FM** incluyen **Tools → Frequency Scan**
@@ -53,6 +62,9 @@ En **Settings → Display → Theme → Black/orange**, la pantalla usa fondo ne
 naranjas. El tema también está disponible en la imagen DMR/FM. Los estados de alarma conservan
 sus indicadores de atención. Ambas opciones son voluntarias y conservan los valores anteriores
 al actualizar.
+
+En D‑STAR se recupera el indicativo al incorporarse tarde a una llamada. **Ajustes → Mi radio**
+permite configurar el sufijo de hasta cuatro caracteres. Gracias a **9V1BF** por las pruebas de interoperabilidad.
 
 ## Bluetooth
 
