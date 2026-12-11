@@ -220,15 +220,11 @@ diff --git a/tests/host/Makefile b/tests/host/Makefile
  	./cwAudioTest
  	./aprsRadioTest
  	./aprsRadioMdcTest
-@@ -1449,7 +1454,7 @@
+@@ -1449,3 +1454,4 @@
  # chip (the soft modem is the test's own stand-in: airSoftmodemTest covers the real one)
  TESTS   += hrc7000AirTest
++hrc7000AirTest: CFLAGS += -I$(ROOT)/platform/hrc7000
  hrc7000AirTest: hrc7000AirTest.c fuzz.h $(HRC7)/hrc7000_air.c $(HRC7)/hrc7000_air.h $(HRC7)/hrc7000_dmr.c $(HRC7)/hrc7000.c $(ROOT)/hal/hal_air.h $(CORE)/dmr/call/dmr_lc.c
--	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_P25=1 -o $@ hrc7000AirTest.c $(HRC7)/hrc7000_air.c $(HRC7)/hrc7000_dmr.c $(HRC7)/hrc7000.c \
-+	$(CC) $(CFLAGS) -I$(ROOT)/hal -I$(ROOT)/platform/hrc7000 -Wshadow -DCONFIG_P25=1 -o $@ hrc7000AirTest.c $(HRC7)/hrc7000_air.c $(HRC7)/hrc7000_dmr.c $(HRC7)/hrc7000.c \
- 		$(CORE)/dmr/fec/dmrFec.c $(CORE)/dmr/call/dmr_lc.c
- 
- # The HR_C7000 BS outbound (drivers/modem/hrc7000/hrc7000_bs.c, split duplex TX half), and the slot engine's suite again
 diff --git a/tests/host/test_tdma_receive.inc b/tests/host/test_tdma_receive.inc
 --- a/tests/host/test_tdma_receive.inc
 +++ b/tests/host/test_tdma_receive.inc
@@ -460,9 +456,7 @@ diff --git a/tests/host/hrc7000AirTest.c b/tests/host/hrc7000AirTest.c
  // HR_C7000 air interface provider and receive tap (drivers/modem/hrc7000/hrc7000_air.c; docs/spec/modem-hrc7000.md 10)
  // on plain arrays standing in for the modem registers and buffers, with a stub soft modem that records what it is fed:
  // the copy set-up and its undoing, every sample once and in order from the interrupt to the tap and the soft modem,
-@@ -10,6 +11,7 @@
- #include <stdio.h>
- #include <string.h>
+@@ -12,4 +13,5 @@
  #include "modem/hrc7000/hrc7000_air.h"
 +#include "p2_modem_link.h"
  #include "fuzz.h"

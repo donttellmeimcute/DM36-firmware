@@ -19,6 +19,18 @@ profile. Do not substitute an unverified FD6818 register value or change
 deviation to imitate a narrower receive filter. Occupied bandwidth and actual
 filter response still require measurements on hardware.
 
+### Gaussian transmit waveform
+
+With D-STAR enabled, both the DM36 and DM32 send the 4800-symbol/s stream
+through the HR_C7000 FM sample RAM with BT 0.5 Gaussian pulse shaping. The
+path bypasses the FM voice filter and pre-emphasis and scales the calibrated
+two-point modulator setting for the profile's nominal ±1.2 kHz. RF gain,
+occupied bandwidth, and decoding on an Icom receiver still need bench
+measurement on the DM36.
+
+For comparison with the original modem pulse filter, build with
+`MAKEFLAGS=CONFIG_DSTAR_TX_GMSK=n python3 tools/build_current.py --board dm36 --tree build/dm36-dstar-rrc`.
+
 The incoming source appears on the home screen after a valid header. The VFO
 and channels with both repeater fields blank use direct routing. With URCALL
 blank, the radio sends `CQCQCQ`.

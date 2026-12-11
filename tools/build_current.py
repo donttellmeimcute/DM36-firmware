@@ -373,6 +373,8 @@ def prepare(tree, dstar=False, board='dm32'):
 	if board == 'dm36':
 		run('git', 'apply', '--binary', ROOT / 'integration/dm36/low-band-fm.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-hotspot-rx-padding.patch', cwd=tree)
+	if dstar:
+		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-tx-gmsk.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
