@@ -74,6 +74,10 @@ variation within the provider's existing time-accuracy limit does not restart Ph
 buffers, overruns, invalid hardware halves, and capture restarts still produce discontinuities; a timed read
 does not combine samples from opposite sides of such a gap.
 
+During acquisition the receiver checks the cadence of synchronization headers across several burst pairs.
+It can lock when one S-ISCH per pair is lost. The following information-bearing header still identifies
+the slot, and the voice path still checks the group and encryption state before playing audio.
+
 ## Initial modem assessment
 
 Phase 2 needs these two waveforms:
