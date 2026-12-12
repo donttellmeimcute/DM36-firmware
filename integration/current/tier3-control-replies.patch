@@ -1,0 +1,149 @@
+diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
+index 2205d5b..1d0a7ae 100644
+--- a/core/dmr/trunk/t3_ms.c
++++ b/core/dmr/trunk/t3_ms.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The DMR Tier III mobile station engine (t3_ms.h, docs/spec/dmr-trunking.md)
+ #include <string.h>
+ #include "config.h"
+@@ -647,9 +648,17 @@ static const t3_tg_t *talk_group(const t3_ms_t *ms)
+ static uint8_t reg_list(const t3_ms_t *ms, uint32_t out[T3_REG_TG_MAX])
+ {
+ 	uint8_t n = 0;
+-	for (uint8_t i = 0; i < ms->cfg->ntg && n < T3_REG_TG_MAX; i++) {
+-		if ((ms->cfg->tg[i].flags & T3_TG_LISTEN) && ms->cfg->tg[i].id < T3_ID_GATEWAY_FIRST) {
+-			out[n++] = ms->cfg->tg[i].id;
++	for (uint8_t i = 0; i < ms->cfg->ntg; i++) {
++		const t3_tg_t *tg = &ms->cfg->tg[i];
++		if (!(tg->flags & T3_TG_LISTEN) || tg->id == T3_ID_NULL || tg->id >= T3_ID_GATEWAY_FIRST)
++			continue;
++		if (n < T3_REG_TG_MAX) {
++			out[n++] = tg->id;
++		} else if (tg->flags & T3_TG_TALK) {
++			// Keep the selected talkgroup attached even when it follows the
++			// seven slots available in the two-block registration list.
++			out[T3_REG_TG_MAX - 1u] = tg->id;
++			break;
+ 		}
+ 	}
+ 	return n;
+@@ -948,7 +957,14 @@ static void registered(t3_ms_t *ms, uint32_t now)
+ // C_ACKD (and C_NACKD, C_WACKD, C_QACKD: the reason code says which) to the radio
+ static void on_ack(t3_ms_t *ms, uint32_t now, const t3_ack_t *a)
+ {
+-	if (!may_send(ms) || (ms->ax.state != T3_AX_WAIT_RESP && ms->ax.state != T3_AX_ACKED) || !is_me(ms, a->dst)) {
++	// A valid registration acceptance can arrive after the response timer,
++	// before the next attempt. Never accept a stale reply before the first
++	// request, during another service, after cancellation or for another MS.
++	bool reg_retry = ms->ax.state == T3_AX_WAIT_SLOT && ms->ax.svc == T3_SVC_REGISTER &&
++		ms->ax.tries != 0 && (a->reason == T3_RC_REG_ACCEPTED || a->reason == T3_RC_REG_SUBSCRIPTION) &&
++		(a->src == T3_ID_REGI || a->src == T3_ID_TATTSI);
++	if (!may_send(ms) || (ms->ax.state != T3_AX_WAIT_RESP && ms->ax.state != T3_AX_ACKED && !reg_retry) ||
++	    !is_me(ms, a->dst)) {
+ 		return;
+ 	}
+ 	t3_svc_t svc = ms->ax.svc;
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index b77c75b..feaf489 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -2289,9 +2289,10 @@ static void dmr_configure(radio_sm_t *sm)
+ 		cfg.own_id = t3s.cfg.own_id;	// the system's ID: calls to it, and the source of ours
+ 		cfg.trunked = true;	// the TSCC owns access; do not wake a conventional repeater after a grant
+ 		cfg.both_slots = sm->t3_both;
+-		// Always let the Tier III parser independently validate hardware-flagged control blocks in listen-only mode.
+-		// The saved accept_bad_crc flag still controls optional single-bit recovery in t3_tap, not CRC validation.
+-		cfg.recheck_headers = (t3s.cfg.opts & T3_OPT_LISTEN_ONLY) != 0;
++		// After an access burst the modem may flag a valid TSCC reply. Forward
++		// the original block for mandatory CRC validation in t3_ms_rx.
++		// Single-bit repair in t3_tap remains restricted to listen-only systems.
++		cfg.recheck_headers = t3m.state != T3_FOLLOW || (t3s.cfg.opts & T3_OPT_LISTEN_ONLY) != 0;
+ 		// Digital monitor follows every grant (t3_monitor), not every burst: the call plays on its own slot and the
+ 		// system's color code, while the other slot carries another call
+ 		cfg.listen.any_cc = cfg.listen.both_ts = false;
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 610a5af..6aedee9 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -11603,7 +11603,10 @@ static void test_t3_channels(void)
+ 	t3_cp_zone(T3_OPT_PRIVATE, 0, 0, NULL);
+ 	req(RREQ_ZONE, 2);
+ 	CHECK(sm.view.channel_number == 7 && radio_t3v.sys == 1 && !radio_t3v.unavail);
++	t3_flagged_control = true;
+ 	t3_site_run(600);
++	CHECK(sim.cfg.recheck_headers);
++	t3_flagged_control = false;
+ 	CHECK(radio_t3v.on && radio_t3v.state == T3_CAMPED && !sm.view.ch.rx_only);
+ 	CHECK(hw.rx_hz == T3_RX_HZ);
+ 	unsigned hunts = radio_t3v.hunts;
+@@ -11848,7 +11851,7 @@ static void test_t3_learn_syscode(void)
+ 	t3_cp_zone(T3_OPT_PRIVATE | T3_OPT_LEARN_SYSCODE, 0, 0, NULL);
+ 	req(RREQ_ZONE, 2);
+ 	t3_site_run(1500);
+-	CHECK(radio_t3v.state == T3_HUNT && radio_t3v.foreign > 0 && !sim.cfg.recheck_headers);
++	CHECK(radio_t3v.state == T3_HUNT && radio_t3v.foreign > 0 && sim.cfg.recheck_headers);
+ 	t3_cp_done();
+ 	t3_site_code = 0;
+ }
+diff --git a/tests/host/t3AccessTest.c b/tests/host/t3AccessTest.c
+index 8da3a43..60886d6 100644
+--- a/tests/host/t3AccessTest.c
++++ b/tests/host/t3AccessTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The DMR Tier III mobile station engine, access side (core/dmr/trunk/t3_ms, CONFIG_DMR_TRUNK_TX): random access,
+ // registration, call requests, cancel, answers to C_AHOY / P_AHOY, P_PROTECT and the end of a call, against a TSCC
+ // simulated slot by slot with PDUs built from the standard's layouts.
+@@ -387,6 +388,25 @@ static void test_reg_list(void)
+ 	camp(&ms);
+ 	frames(&ms, 2);
+ 	CHECK(nsent == 1 && ms.reg_tgs == 7, "eight: seven in the list (%u)", ms.reg_tgs);
++
++	// A long group list must include the selected TG. Check the actual two
++	// transmitted blocks, including the fields that cross their boundary.
++	setup(T3_OPT_PRIVATE | T3_OPT_REG_TG, true);
++	static const uint32_t site[] = { 1, 2, 8, 9, 3112, 31121, 314946, 316274, 215695 };
++	cfg.ntg = sizeof site / sizeof site[0];
++	for (unsigned i = 0; i < cfg.ntg; i++)
++		cfg.tg[i] = (t3_tg_t){ site[i], T3_TG_LISTEN | (i == 8 ? T3_TG_TALK : 0) };
++	camp(&ms);
++	frames(&ms, 2);
++	h = reg_list_ahoy(2);
++	rx(&ms, 1, &h);
++	frames(&ms, 1);
++	CHECK(nup == 1 && nup_blocks == 2 && ms.reg_tgs == 7, "long list with selected TG");
++	memcpy(d, up_blocks[0], 12);
++	memcpy(d + 12, up_blocks[1], 12);
++	for (unsigned i = 0; i < 7; i++)
++		CHECK(addr_at(d, i) == site[i == 6 ? 8 : i], "address in slot %u", i);
++	CHECK(t3_udt_crc_ok((const uint8_t (*)[T3_UDT_BLOCK])up_blocks, 2), "long list CRC");
+ }
+ 
+ static void test_no_answer(void)
+@@ -494,6 +514,21 @@ static void test_ra_on_air(void)
+ 	CHECK(ms.reg == T3_REG_OK && nsent == 1 && ms.st.ra_log[0].frames == 7, "taken, %u frames after",
+ 	      ms.st.ra_log[0].frames);
+ 
++	// An addressed acceptance during backoff is still for this registration.
++	setup(T3_OPT_PRIVATE, true);
++	camp(&ms);
++	frames(&ms, 2);
++	t3_ms_sent(&ms, T, true);
++	for (int i = 0; i < 12 && ms.ax.state == T3_AX_WAIT_RESP; i++) frame(&ms);
++	CHECK(ms.ax.state == T3_AX_WAIT_SLOT && nsent == 1, "still in backoff");
++	t3_csbk_t late = ack(T3_OP_C_ACKD, T3_RC_REG_ACCEPTED, OWN + 1, T3_ID_REGI);
++	rx(&ms, 1, &late);
++	CHECK(ms.reg != T3_REG_OK, "foreign ACK ignored");
++	late.u.ack.dst = OWN;
++	rx(&ms, 1, &late);
++	frames(&ms, 12);
++	CHECK(ms.reg == T3_REG_OK && nsent == 1, "late acceptance cancels retry");
++
+ 	// Dropped: the backoff starts at the next frame
+ 	setup(T3_OPT_PRIVATE, true);
+ 	camp(&ms);
