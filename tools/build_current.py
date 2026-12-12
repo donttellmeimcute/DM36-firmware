@@ -372,6 +372,7 @@ def prepare(tree, dstar=False, board='dm32'):
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'auto-mappings.patch', cwd=tree)
 	if board == 'dm36':
 		run('git', 'apply', '--binary', ROOT / 'integration/dm36/low-band-fm.patch', cwd=tree)
+		run('git', 'apply', '--binary', ROOT / 'integration/dm36/quiet-receive.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-hotspot-rx-padding.patch', cwd=tree)
 	if dstar:
 		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-tx-gmsk.patch', cwd=tree)
