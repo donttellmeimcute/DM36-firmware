@@ -51,10 +51,10 @@ class StandardReceiveTools(unittest.TestCase):
                 patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
                 patch.object(build_current, 'run') as run:
             build_current.main()
-        self.assertEqual(run.call_count, 5)
-        apply_gain, apply_ui, apply_startup, sync_catalogs, make = [call.args for call in run.call_args_list]
+        self.assertEqual(run.call_count, 6)
+        apply_gain, apply_ui, apply_startup, apply_t3, sync_catalogs, make = [call.args for call in run.call_args_list]
         for apply, name in ((apply_gain, 'weak-uhf-rx.patch'), (apply_ui, 'ui-bubble-palettes.patch'),
-                            (apply_startup, 'startup-cat.patch')):
+                            (apply_startup, 'startup-cat.patch'), (apply_t3, 'tier3-control-replies.patch')):
             self.assertEqual(apply[:3], ('git', 'apply', '--binary'))
             self.assertEqual(apply[3].name, name)
         self.assertEqual(sync_catalogs[0], 'python3')
