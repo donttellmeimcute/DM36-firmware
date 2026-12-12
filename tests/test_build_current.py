@@ -15,6 +15,20 @@ spec.loader.exec_module(build_current)
 
 
 class BuildTreeGuards(unittest.TestCase):
+    def test_high_band_gain_default_and_opt_out(self):
+        cases = (([], True), (['--weak-uhf-rx'], True), (['--no-weak-uhf-rx'], False))
+        for options, enabled in cases:
+            args = ['build_current.py', '--board', 'dm36', *options]
+            with self.subTest(options=options), patch('sys.argv', args), \
+                    patch.object(build_current, 'check_monitor_cw'), \
+                    patch.object(build_current, 'prepare'), \
+                    patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
+                    patch.object(build_current, 'run') as run:
+                build_current.main()
+                applied = [call.args[3] for call in run.call_args_list
+                           if call.args[:3] == ('git', 'apply', '--binary')]
+                self.assertEqual(applied.count(build_current.PATCH_DIR / 'weak-uhf-rx.patch'), int(enabled))
+
     def test_refuses_nonempty_directory_without_initializing_git(self):
         with TemporaryDirectory() as directory:
             tree = Path(directory)
@@ -37,9 +51,10 @@ class StandardReceiveTools(unittest.TestCase):
                 patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
                 patch.object(build_current, 'run') as run:
             build_current.main()
-        self.assertEqual(run.call_count, 4)
-        apply_ui, apply_startup, sync_catalogs, make = [call.args for call in run.call_args_list]
-        for apply, name in ((apply_ui, 'ui-bubble-palettes.patch'), (apply_startup, 'startup-cat.patch')):
+        self.assertEqual(run.call_count, 5)
+        apply_gain, apply_ui, apply_startup, sync_catalogs, make = [call.args for call in run.call_args_list]
+        for apply, name in ((apply_gain, 'weak-uhf-rx.patch'), (apply_ui, 'ui-bubble-palettes.patch'),
+                            (apply_startup, 'startup-cat.patch')):
             self.assertEqual(apply[:3], ('git', 'apply', '--binary'))
             self.assertEqual(apply[3].name, name)
         self.assertEqual(sync_catalogs[0], 'python3')

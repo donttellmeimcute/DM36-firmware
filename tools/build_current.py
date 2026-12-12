@@ -417,6 +417,8 @@ def main():
 	                help='build experimental D-STAR DV for the VFO and stored channels (RF unverified)')
 	ap.add_argument('--no-m17', action='store_true', help='build with CONFIG_M17=n (M17 voice; Codec 2 real time on the MCU unverified)')
 	ap.add_argument('--no-mdc1200', action='store_true', help='build with CONFIG_MDC1200=n (MDC-1200 ID on FM channels)')
+	ap.add_argument('--weak-uhf-rx', action=argparse.BooleanOptionalAction, default=True,
+	                help='experimental DM36 adaptive receive gain on 600-900 MHz (default on)')
 	ap.add_argument('--p25-phase2', action='store_true',
 	                help='enable experimental P25 Phase 2 trunked voice')
 	ap.add_argument('--p25-phase2-calibration', type=Path, metavar='FILE',
@@ -467,6 +469,8 @@ def main():
 				write_profiles(tree, args.board, args.p25_phase2_calibration)
 			except (KeyError, OSError, TypeError, ValueError) as error:
 				ap.error(str(error))
+	if args.board == 'dm36' and args.weak_uhf_rx:
+		run('git', 'apply', '--binary', PATCH_DIR / 'weak-uhf-rx.patch', cwd=tree)
 	for patch in ('ui-bubble-palettes.patch', 'startup-cat.patch'):
 		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
