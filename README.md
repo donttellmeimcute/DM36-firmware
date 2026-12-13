@@ -32,6 +32,10 @@ En **Ajustes → Teclas**, puedes asignar **Modo directo (Talk Around)** a la pu
 o larga de una tecla programable. En un canal convencional FM o DMR con desplazamiento,
 transmite en la frecuencia de recepción. Pulsa la tecla otra vez para recuperar el desplazamiento.
 
+También puedes usar **\* → 9**. En reposo, todos los estilos visuales muestran **DIR** al activar
+el modo directo y **RPT** al recuperar el desplazamiento del repetidor. **SPL** indica que el canal
+DMR tiene un desplazamiento con modo directo forzado. En FM se muestra el tono de transmisión efectivo.
+
 Mantén pulsado **Back** para ir al VFO que ya tienes configurado en el radio.
 La pulsación corta sigue retrocediendo en los menús.
 

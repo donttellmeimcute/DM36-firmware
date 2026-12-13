@@ -1,0 +1,385 @@
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index 65b04a9..ac5b680 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 Custom UI author (changes)
+ //
+ // Rounded bubbles on a dark background with selectable palettes. It is an optional choice under
+@@ -476,7 +477,7 @@ static void cu_strip(const radio_view_t *v, const ui_state_t *s, radio_state_t s
+ 	int w = gfx_width(), cy = CU_STRIP_Y + CU_STRIP_H / 2;
+ 	cu_bubble(CU_STRIP_X_PAD, CU_STRIP_Y, w - 2 * CU_STRIP_X_PAD, CU_STRIP_H, 9, CU_BOX);
+ 
+-	const char *word = TR(TOP_STATE_IDLE, "IDLE");
++	const char *word = idle_word(v);
+ 	color_t fill = CU_SEL, ink = CU_INK;
+ 	bool idle = false;
+ 	if (st == RS_IDLE && s->scanning)
+@@ -939,9 +940,9 @@ static __attribute__((noinline)) bool cu_home(const radio_view_t *v, const ui_st
+ 			sb_str(&b, "AM");
+ 		else {
+ 			sb_str(&b, v->ch.bw == RADIO_BW_25K ? "25K" : "12.5K");
+-			if (v->ch.tx_tone.type != TONE_NONE) {
++			if (fm_tx_tone(v)->type != TONE_NONE) {
+ 				sb_str(&b, " T");
+-				sb_tone(&b, &v->ch.tx_tone);
++				sb_tone(&b, fm_tx_tone(v));
+ 			}
+ 			if (v->ch.rx_tone.type != TONE_NONE) {
+ 				sb_str(&b, " R");
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 81d61ae..6f3f889 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -457,6 +457,11 @@ msgctxt "WHY_VOX_NOT_ON_RADIO_YET"
+ msgid "VOX: not on this radio yet"
+ msgstr "VOX: aún no en esta radio"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_WHY_TALKAROUND_SPLIT"
++msgid "Use FM or DMR with an offset"
++msgstr "Usa FM o DMR con desplazamiento"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_BANDWIDTH_25_KHZ"
+ msgid "Bandwidth 25 kHz"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 128a377..5947504 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -457,6 +457,11 @@ msgctxt "WHY_VOX_NOT_ON_RADIO_YET"
+ msgid "VOX: not on this radio yet"
+ msgstr "VOX : non disponible"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_WHY_TALKAROUND_SPLIT"
++msgid "Use FM or DMR with an offset"
++msgstr "Utilisez FM ou DMR avec décalage"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_BANDWIDTH_25_KHZ"
+ msgid "Bandwidth 25 kHz"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index a39b343..d6d59c9 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -457,6 +457,11 @@ msgctxt "WHY_VOX_NOT_ON_RADIO_YET"
+ msgid "VOX: not on this radio yet"
+ msgstr "VOX: non ancora su questa radio"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_WHY_TALKAROUND_SPLIT"
++msgid "Use FM or DMR with an offset"
++msgstr "Usa FM o DMR con offset"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_BANDWIDTH_25_KHZ"
+ msgid "Bandwidth 25 kHz"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index d0684bc..f8f53d5 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -459,6 +459,11 @@ msgctxt "WHY_VOX_NOT_ON_RADIO_YET"
+ msgid "VOX: not on this radio yet"
+ msgstr "VOX：本机尚未支持"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_WHY_TALKAROUND_SPLIT"
++msgid "Use FM or DMR with an offset"
++msgstr "请使用有频差的 FM 或 DMR 信道"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_BANDWIDTH_25_KHZ"
+ msgid "Bandwidth 25 kHz"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 4e9a638..ba03383 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1628,6 +1628,13 @@ static void quick_unavailable(uint8_t kind)
+ 	case QT_MODE: ui_toast(TR(WHY_VFO_ONE_MODE_IN_BUILD, "VFO: one mode in this build")); break;
+ 	case QT_TO_VFO: ui_toast(TR(WHY_VFO_NOT_IN_BUILD, "VFO: not in this build")); break;
+ 	case QT_VOX: ui_toast(TR(WHY_VOX_NOT_ON_RADIO_YET, "VOX: not on this radio yet")); break;
++#if CONFIG_TALKAROUND
++	case QT_TALKAROUND:
++		ui_toast(view->ch.rx_only ? TR(DENY_WHY_RX_ONLY, "This channel is RX only") :
++			 !ui_talkaround_ready(view) ? TR(DENY_WHY_CHANNEL_BUSY, "Channel busy") :
++			 TR(QUICK_WHY_TALKAROUND_SPLIT, "Use FM or DMR with an offset"));
++		break;
++#endif
+ 	default: ui_toast(TR(WHY_NOT_IN_BUILD, "Not in this build")); break;
+ 	}
+ }
+@@ -1635,7 +1642,7 @@ static void quick_unavailable(uint8_t kind)
+ #if CONFIG_TALKAROUND
+ static void talkaround_toggle(void)
+ {
+-	if (view->talkaround || ui_talkaround_available(view))
++	if (ui_talkaround_ready(view) && (view->talkaround || ui_talkaround_available(view)))
+ 		radio_req_talkaround(!view->talkaround);
+ 	else
+ 		quick_unavailable(QT_TALKAROUND);
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index a31f5c3..cc24f17 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -714,6 +714,25 @@ static int draw_clear_voice(const font_t *f, int x, int y, color_t color)
+ 	return x + d + f->w / 2;
+ }
+ 
++// Use the idle pill on tall screens so the active path fits even with a full status strip.
++// RX, TX, scan and transmit warnings still take precedence.
++static const char *idle_word(const radio_view_t *v)
++{
++	if (CONFIG_TALKAROUND && gfx_height() >= UI_TALL_PX && !v->scan && !v->hotspot &&
++	    !v->aprs_tx && !v->tx_auto && ui_talkaround_available(v)) {
++		if (v->talkaround)
++			return "DIR";
++		// Forced DMO uses the programmed split without repeater timing.
++		return v->ch.mode == RADIO_MODE_DMR && v->ch.dmo ? "SPL" : "RPT";
++	}
++	return TR(TOP_STATE_IDLE, "IDLE");
++}
++
++static const subtone_t *fm_tx_tone(const radio_view_t *v)
++{
++	return CONFIG_TALKAROUND && v->talkaround ? &v->ch.rx_tone : &v->ch.tx_tone;
++}
++
+ // Status strip (P2): state pill, mode, monitor, lock, unread messages, signal, battery.
+ // A titled screen (prefix and / or name) on a display under UI_TALL_PX high merges its title into the strip
+ // (wireframes 160x128 and 128x64): the pill shows only while not idle, the signal bars and the battery give way to the
+@@ -759,7 +778,7 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+ 	bool centered = centered_home() && !titled;
+ 	int ph = L->strip_h - 1;
+ 	bool merged = titled && gfx_height() < UI_TALL_PX;
+-	const char *word = TR(TOP_STATE_IDLE, "IDLE");
++	const char *word = idle_word(v);
+ 	bool single_hue = ui_theme_is_night(ui_theme) || ui_theme == UI_THEME_BLACK_ORANGE;
+ 	color_t pbg = ui_col.idle, pfg = single_hue ? ui_col.fg : ui_col.pill_fg;
+ 	// FM with the monitor holding the squelch open shows RX, as the green LED does (radio_sm.c outputs()); MON stays
+@@ -2245,17 +2264,18 @@ static void draw_chips(const radio_view_t *v, const ui_state_t *s)
+ 	bool tone_temp = (v->temp & (RADIO_TEMP_TX_TONE | RADIO_TEMP_RX_TONE)) != 0;
+ 	if (tone_temp)
+ 		x = gfx_text(f, x, y, GLYPH_DOT, ui_col.warn);
+-	if (v->ch.tx_tone.type == TONE_NONE && v->ch.rx_tone.type == TONE_NONE) {
++	const subtone_t *tx = fm_tx_tone(v);
++	if (tx->type == TONE_NONE && v->ch.rx_tone.type == TONE_NONE) {
+ 		sb_str(&b, TR(CHIP_NO_TONE, "No tone"));
+ 	} else {
+-		if (v->ch.tx_tone.type != TONE_NONE) {
+-			if (v->ch.tx_tone.type == TONE_CTCSS)
++		if (tx->type != TONE_NONE) {
++			if (tx->type == TONE_CTCSS)
+ 				sb_chr(&b, 'T');
+-			sb_tone(&b, &v->ch.tx_tone);
++			sb_tone(&b, tx);
+ 		}
+-		bool differ = v->ch.rx_tone.type != v->ch.tx_tone.type || v->ch.rx_tone.value != v->ch.tx_tone.value;
++		bool differ = v->ch.rx_tone.type != tx->type || v->ch.rx_tone.value != tx->value;
+ 		if (v->ch.rx_tone.type != TONE_NONE && differ) {
+-			if (v->ch.tx_tone.type != TONE_NONE)
++			if (tx->type != TONE_NONE)
+ 				sb_chr(&b, ' ');
+ 			sb_chr(&b, 'R');
+ 			sb_tone(&b, &v->ch.rx_tone);
+@@ -3959,8 +3979,8 @@ static void draw_tx(const radio_view_t *v, const ui_state_t *s)
+ 		if (v->dtmf_digits[0] != '\0') {
+ 			sb_str(&b, "DTMF ");
+ 			sb_str(&b, v->dtmf_digits);
+-		} else if (v->ch.tx_tone.type != TONE_NONE) {
+-			sb_tone(&b, &v->ch.tx_tone);
++		} else if (fm_tx_tone(v)->type != TONE_NONE) {
++			sb_tone(&b, fm_tx_tone(v));
+ 		}
+ 		break;
+ 	default: break;
+@@ -4160,7 +4180,7 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+         else {
+             sb_str(&b, v->ch.bw == RADIO_BW_25K ? "25k" : "12.5k");
+             sb_str(&b, "  TX ");
+-            if (v->ch.tx_tone.type == TONE_NONE) sb_str(&b, "--"); else sb_tone(&b, &v->ch.tx_tone);
++            if (fm_tx_tone(v)->type == TONE_NONE) sb_str(&b, "--"); else sb_tone(&b, fm_tx_tone(v));
+             sb_str(&b, "  RX ");
+             if (v->ch.rx_tone.type == TONE_NONE) sb_str(&b, "--"); else sb_tone(&b, &v->ch.rx_tone);
+         }
+@@ -5915,12 +5935,21 @@ int32_t ui_vfo_aes_id(const radio_view_t *v)
+ 
+ bool ui_talkaround_available(const radio_view_t *v)
+ {
+-	return CONFIG_TALKAROUND && !v->vfo_am && !v->ch.rx_only && v->ch.kind == CODEPLUG_KIND_NONE &&
++#if CONFIG_DMR_TRUNK
++	if (v->ch.mode == RADIO_MODE_DMR && v->t3.sys)
++		return false;
++#endif
++	return CONFIG_TALKAROUND && !v->am && !v->vfo_am && !v->ch.rx_only && v->ch.kind == CODEPLUG_KIND_NONE &&
+ 	       v->ch.tx_hz != 0 && v->ch.tx_hz != v->ch.rx_hz &&
+ 	       (v->ch.mode == RADIO_MODE_FM || v->ch.mode == RADIO_MODE_DMR) &&
+ 	       board_in_band(v->ch.rx_hz, true) && !board_manual_fm_tx_only(v->ch.rx_hz);
+ }
+ 
++bool ui_talkaround_ready(const radio_view_t *v)
++{
++	return !v->scan && (v->state == RS_IDLE || (v->ch.mode == RADIO_MODE_FM && v->state == RS_RX));
++}
++
+ uint8_t ui_quick_kind(int pos, const radio_view_t *v)
+ {
+ 	static const uint8_t fm[UI_QUICK_TILES] = {
+@@ -6103,7 +6132,7 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ 		return feat(UI_FEAT_MONITOR_LATCH);
+ 	case QT_TALKAROUND:
+ 		sb_str(&b, v->talkaround ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+-		return !v->scan && (v->state == RS_IDLE || (v->ch.mode == RADIO_MODE_FM && v->state == RS_RX));
++		return ui_talkaround_ready(v);
+ 	case QT_VOX:
+ 		sb_str(&b, v->vox_on ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+ 		return feat(UI_FEAT_VOX) && v->ch.mode == RADIO_MODE_FM;
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index 929251b..2e3dbfb 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -182,6 +182,7 @@ enum {
+ };
+ // The tile kind at position 0..8 (keys 1..9) for this channel or the VFO
+ bool ui_talkaround_available(const radio_view_t *v);
++bool ui_talkaround_ready(const radio_view_t *v);
+ uint8_t ui_quick_kind(int pos, const radio_view_t *v);
+ const char *ui_vfo_mode_name(uint8_t mode, uint8_t variant);
+ uint8_t ui_vfo_variant(const radio_view_t *v);
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index 6e0f171..51256a1 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -342,7 +342,9 @@ The board maps the hook to its chip; the core owns the timing.
+ 
+ On a split conventional FM or DMR channel or VFO, Talkaround sends on the receive frequency. FM sends the receive
+ CTCSS/DCS setting, and DMR uses direct-mode signaling. Channel changes restore the programmed split. All transmit
+-checks apply to the frequency in use.
++checks apply to the frequency in use. On tall displays, all visual styles use the idle indicator for the active
++path on eligible splits. The radio view determines the indicator and the FM transmit tone. RX, TX and warnings
++take priority. The assigned key and Quick tile share the same readiness check.
+ 
+ ### 3.4 VOX (CONFIG_VOX; the `vox` setting is off by default)
+ 
+diff --git a/docs/user/08-fm.md b/docs/user/08-fm.md
+index 469ec93..7e056c0 100644
+--- a/docs/user/08-fm.md
++++ b/docs/user/08-fm.md
+@@ -1,4 +1,5 @@
+ <!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 lyra XE1POC (changes) -->
+ 
+ # FM
+ 
+@@ -84,6 +85,8 @@ try a frequency as DMR, copy it to the VFO and switch the VFO's mode there ([the
+ 
+ On a split FM channel or VFO, press **\*** and **9** to talk directly on the receive frequency, using the receive
+ CTCSS or DCS setting. Press the same keys again to restore the repeater split. Brightness is in **Settings > Display**.
++On tall displays the idle indicator reads **DIR** for Talkaround and **RPT** for the programmed split.
++The transmit tone shown on Home follows the selected path.
+ 
+ ## VOX
+ 
+diff --git a/docs/user/09-dmr.md b/docs/user/09-dmr.md
+index 4618d38..108ca06 100644
+--- a/docs/user/09-dmr.md
++++ b/docs/user/09-dmr.md
+@@ -1,4 +1,5 @@
+ <!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 lyra XE1POC (changes) -->
+ 
+ # DMR
+ 
+@@ -223,7 +224,9 @@ On a DMR channel, **\*** opens these tiles:
+ <img src="../ux/screens/160x120i5/quick_dmr.png" width="200" alt="Quick settings on a DMR channel">
+ 
+ On a split conventional DMR channel or VFO, press **\*** and **9** for **Talkaround**. The radio transmits in
+-direct mode on the receive frequency. Turn it off to restore the repeater split.
++direct mode on the receive frequency. Turn it off to restore the repeater split. On tall displays, the idle
++indicator reads **DIR** for Talkaround and **RPT** for repeater operation. **SPL** means the programmed
++offset is active with forced direct-mode timing.
+ 
+ | Key | Tile | What it does |
+ |---|---|---|
+@@ -235,7 +238,7 @@ direct mode on the receive frequency. Turn it off to restore the repeater split.
+ | **6** | Privacy | Privacy on or off. In the VFO this tile is TX freq ([Split](07-channels-zones-vfo.md#split-repeater-offset)) |
+ | **7** | Dual | Dual watch on or off |
+ | **8** | Talk to | Opens the talk target picker |
+-| **9** | Bright | Opens the brightness editor |
++| **9** | Bright / Talkaround | Opens brightness on simplex or toggles Talkaround on a conventional split |
+ | **0** | | Opens Settings |
+ 
+ To change the color code, press **\***, **3**. Press **Up** or **Down**, or type the code (0 to 15). Press **OK** to
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 4a3c761..659ed15 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1541,6 +1541,8 @@ static const flow_t flows_k[] = {
+ 	{ "K hold Back stays in VFO", "vfokey", "long:back", "screen=home vfo=1", 1, false },
+ #endif
+ #if CONFIG_TALKAROUND
++	{ "K Talkaround on simplex explains the required split", "", "talkaroundkey",
++	  "toast=Use_FM_or_DMR_with_an_offset voice_tx=453625000", 1, false },
+ 	{ "K Talkaround key uses VFO RX as TX", "ok 4 up ok quick 5 up ok back", "talkaroundkey",
+ 	  "voice_tx=146520000 txfreq=147120000", 1, false },
+ 	{ "K Talkaround key hold restores the split", "ok 4 up ok quick 5 up ok back talkaroundkey",
+@@ -3186,8 +3188,56 @@ static void bubble_checks(void)
+ }
+ #endif
+ 
++#if CONFIG_TALKAROUND && CONFIG_UI_KAWAII && CONFIG_UI_COLOR
++// Check the published TX frequency separately from the text drawn by each renderer.
++static void talkaround_style_checks(void)
++{
++	static const char *const sizes[] = { "240x320", "240x320i10x5" };
++	static const struct { const char *setup, *direct, *repeat; } cases[] = {
++		{ "down down expect:mode=fm", "talkaroundkey expect:voice_tx=146940000 expect:txfreq=146340000 expect:hides=100.0",
++		  "long:talkaroundkey expect:voice_tx=146340000" },
++		{ "down down dlmode:dmr expect:mode=dmr", "quick 9 back expect:voice_tx=146940000 expect:txfreq=146340000",
++		  "talkaroundkey expect:voice_tx=146340000" },
++		{ "vfokey quick 5 up ok back expect:mode=fm", "long:talkaroundkey expect:voice_tx=146520000 expect:txfreq=147120000",
++		  "quick 9 back expect:voice_tx=147120000" },
++		{ "vfokey quick 4 6 up ok back expect:mode=dmr", "quick 9 back expect:voice_tx=146520000 expect:txfreq=147120000",
++		  "quick 9 back expect:voice_tx=147120000" },
++	};
++	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; g++) {
++		for (unsigned style = 0; style < UI_STYLE_COUNT; style++) {
++			for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
++				char err[256] = "", issues[1][160] = { "" };
++				sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++				ui_svc_setting_set(UI_SET_CLASSIC_STYLE, style);
++				ui_apply_setting(UI_SET_CLASSIC_STYLE, style);
++				if (!sim_run("battery:100 wait:300 expect:hides=DIR expect:hides=RPT", err, sizeof err) ||
++				    !sim_run(cases[i].setup, err, sizeof err) ||
++				    !sim_run("expect:shows=RPT expect:hides=DIR", err, sizeof err) ||
++				    !sim_run(cases[i].direct, err, sizeof err) ||
++				    !sim_run("expect:screen=home expect:shows=DIR expect:hides=RPT", err, sizeof err) ||
++				    sim_layout_issues(issues, 1) ||
++				    !sim_run("pttdown expect:shows=TX expect:hides=DIR pttup wait:300 expect:shows=DIR", err, sizeof err) ||
++				    !sim_run(cases[i].repeat, err, sizeof err) ||
++				    !sim_run("expect:screen=home expect:shows=RPT expect:hides=DIR", err, sizeof err) ||
++				    sim_layout_issues(issues, 1)) {
++					printf("FAIL Talkaround [%s style %u, %s]: %s %s\n", sizes[g], style, cases[i].setup, err, issues[0]);
++					fails++;
++				}
++			}
++		}
++	}
++	if (!fails)
++		printf("# Talkaround passed in %u styles on both display geometries\n", (unsigned)UI_STYLE_COUNT);
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
++#if CONFIG_TALKAROUND && CONFIG_UI_KAWAII && CONFIG_UI_COLOR
++	talkaround_style_checks();
++	if (argc > 1 && !strcmp(argv[1], "--talkaround"))
++		return fails != 0;
++#endif
+     (void)argc; (void)argv;
+ #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR && CONFIG_UI_BUBBLES
+     if (argc > 1 && !strcmp(argv[1], "--bubbles")) { bubble_checks(); return fails != 0; }
