@@ -493,6 +493,8 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-rx-tracking.patch', cwd=tree)
 	if args.board == 'dm36':
 		run('git', 'apply', '--binary', PATCH_DIR / 'tier3-group-dialing-and-fm-release.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'fd6818-dcs-copy.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'frequency-copy.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'fd6818-dcs-turnoff.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'dcs-qualified-release.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-adp.patch', cwd=tree)
