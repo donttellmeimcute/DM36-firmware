@@ -502,6 +502,7 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'rx-scan-squelch.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'air-grid-dtmf.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'easy-controls.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'digital-search.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'compact-menus.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed

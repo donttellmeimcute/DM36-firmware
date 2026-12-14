@@ -1,0 +1,347 @@
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -212,2 +212,5 @@
+ bool ui_hub_key(const input_event_t *ev);
++#if CONFIG_MONITOR_SCAN
++bool ui_rx_summary(const radio_monitor_view_t *m, char *line, size_t size);
++#endif
+ void ui_scan_toggle(void);
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1512,6 +1512,65 @@
+ }
++
++#if CONFIG_MONITOR_SCAN
++// Format only the current verified hit. Unknown IDs are left out, zero is a valid CC, NAC or RAN.
++bool ui_rx_summary(const radio_monitor_view_t *m, char *line, size_t size)
++{
++	sbuf_t b;
++	sb_init(&b, line, size);
++	if (m->state != MC_HELD || m->restore_fault)
++		return false;
++	switch (m->mode) {
++	case MC_DMR:
++		sb_str(&b, "DMR");
++		if (m->cc < 16) {
++			sb_str(&b, " CC");
++			sb_u32(&b, m->cc, 1);
++		}
++		if (m->ts == 1 || m->ts == 2) {
++			sb_str(&b, " TS");
++			sb_u32(&b, m->ts, 1);
++		}
++		break;
++	case MC_P25:
++		sb_str(&b, "P25");
++		if (m->id <= 0xfff) {
++			sb_str(&b, " NAC");
++			sb_hex(&b, m->id, 3);
++		}
++		break;
++	case MC_NXDN48:
++	case MC_NXDN96:
++		sb_str(&b, m->mode == MC_NXDN48 ? "NXDN48" : "NXDN96");
++		if (m->id <= 63) {
++			sb_str(&b, " RAN");
++			sb_u32(&b, m->id, 1);
++		}
++		break;
++	default:
++		return false;
++	}
++	if (m->tg && m->tg != UINT32_MAX) {
++		sb_str(&b, " TG");
++		sb_u32(&b, m->tg, 1);
++	} else if (m->control || m->dmr_control) {
++		sb_str(&b, " CTRL");
++	}
++	return true;
++}
++#endif
+ 
+ void ui_home_draw(void)
+ {
++#if CONFIG_MONITOR_SCAN
++	// Borrow the bottom row for this frame. Never queue a toast or hide a real notification.
++	char line[25];
++	const char *saved = ui_st.toast;
++	if (!saved && !ui_st.entry && ui_st.banner.kind == UI_BANNER_NONE &&
++	    view->monitor_scan.auto_digital && ui_rx_summary(&view->monitor_scan, line, sizeof line))
++		ui_st.toast = line;
++#endif
+ 	ui_draw_home(view, &ui_st);
++#if CONFIG_MONITOR_SCAN
++	ui_st.toast = saved;
++#endif
+ }
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -634,21 +634,20 @@
+ {
+-	if (v->ch.kind != CODEPLUG_KIND_NONE) {
+-		return codeplug_kind_name(v->ch.kind);
+-	}
+-	#if CONFIG_MONITOR_SCAN
++#if CONFIG_MONITOR_SCAN
+ 	if (v->monitor_scan.auto_digital && v->monitor_scan.state == MC_HELD) {
+ 		const radio_monitor_view_t *m = &v->monitor_scan;
+ 		switch (m->mode) {
+ 		case MC_DMR: return m->dmr_control == MONITOR_DMR_TSCC ? "DMR T3" : "DMR";
+ 		case MC_P25: return m->control ? "P25T" : "P25";
+ 		case MC_NXDN48: return m->control ? "NX48T" : "NX48";
+ 		case MC_NXDN96: return m->control ? "NX96T" : "NX96";
+ 		case MC_DPMR: return "dPMR";
+ 		case MC_YSF: return "YSF";
+ 		case MC_M17: return "M17";
+ 		case MC_DSTAR: return "D-STAR";
+ 		default: break;
+ 		}
+ 	}
+ #endif
++	if (v->ch.kind != CODEPLUG_KIND_NONE)
++		return codeplug_kind_name(v->ch.kind);
+ 	return v->ch.mode == RADIO_MODE_FM && v->am ? "AM" : ui_mode_name(v->ch.mode);
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -10700,5 +10700,5 @@
+ 			out->source_id = sm->view.p25.src;
+ 			out->id = sm->view.p25.nac;
+-			if (sm->view.p25.dst && !(sm->view.p25.flags & RADIO_P25_UNIT))
+-				out->tg = sm->view.p25.dst;
++			out->tg = sm->view.p25.dst && !(sm->view.p25.flags & RADIO_P25_UNIT) ?
++				sm->view.p25.dst : UINT32_MAX;
+ 			return MC_P25;
+@@ -10723,12 +10723,16 @@
+ 				out->missing = d.refusals && !d.assigned_hz ? d.assigned_chan : UINT16_MAX;
+ 				out->source_id = sm->view.nxdn.src;
+-				if (sm->view.nxdn.dst) out->tg = sm->view.nxdn.dst;
++				if (sm->view.nxdn.flags & RADIO_NXDN_RX)
++					out->id = sm->view.nxdn.ran;
++				out->tg = (sm->view.nxdn.flags & RADIO_NXDN_RX) &&
++					  !(sm->view.nxdn.flags & RADIO_NXDN_UNIT) && sm->view.nxdn.dst ?
++					sm->view.nxdn.dst : UINT32_MAX;
+ 				return monitor_probes[sm->monitor_probe].mode;
+ 			}
+ 		}
+ 		if ((sm->view.nxdn.flags & RADIO_NXDN_RX) && sm->view.nxdn.src) {
+ 			out->source_id = sm->view.nxdn.src;
+ 			out->id = sm->view.nxdn.ran;
+-			if (!(sm->view.nxdn.flags & RADIO_NXDN_UNIT))
+-				out->tg = sm->view.nxdn.dst;
++			out->tg = sm->view.nxdn.dst && !(sm->view.nxdn.flags & RADIO_NXDN_UNIT) ?
++				sm->view.nxdn.dst : UINT32_MAX;
+ 			return (sm->view.nxdn.flags & RADIO_NXDN_9600) ? MC_NXDN96 : MC_NXDN48;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -7600,6 +7600,6 @@
+ // Internal tool IDs stay independent of the shortcuts assigned to visible rows.
+ enum { T_SCAN, T_POSITION, T_HOTSPOT, T_USB_NET, T_SFR, T_ROAM, T_DIAG, T_APRS, T_BATTERY, T_ZONE_OFFER,
+-       T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW, T_SATELLITE, T_FREQ_COPY, T_COUNT };
++       T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW, T_SATELLITE, T_FREQ_COPY, T_DIGITAL_SEARCH, T_COUNT };
+ 
+ // Defined with the generic settings groups below; appended to Tools so every existing tool keeps its number
+ #if CONFIG_SCAN && CONFIG_UI_SETTINGS
+@@ -8010,6 +8010,8 @@
+ 	if (i == T_RSSI_GRAPH)
+ 		return CONFIG_RSSI_GRAPH;
++	if (i == T_DIGITAL_SEARCH)
++		return CONFIG_MONITOR_SCAN;
+ 	if (i == T_MONITOR_SCAN || i == T_FREQ_COPY) {
+ #if CONFIG_MONITOR_SCAN
+ 		return i == T_MONITOR_SCAN || (board.radio && board.radio->frequency_copy != NULL);
+ #else
+@@ -8058,4 +8060,5 @@
+ #if CONFIG_MONITOR_SCAN
+ 		[T_MONITOR_SCAN] = TRN(MSCAN_TITLE, "Frequency Scan"),
+ 		[T_FREQ_COPY] = TRN(MSCAN_COPY, "Frequency Copy"),
++		[T_DIGITAL_SEARCH] = TRN(MSCAN_DIGITAL_SEARCH, "Digital Search"),
+ #endif
+@@ -8170,4 +8173,27 @@
+ }
++
++#if CONFIG_MONITOR_SCAN
++static void signal_search(bool copy)
++{
++	const radio_view_t *v = ui_view();
++	if (!copy && v->monitor_scan.auto_digital && v->monitor_scan.state != MC_OFF) {
++		ui_push(SCR_MONITOR_SCAN, 0);
++		return;
++	}
++	uint32_t hz = v->ch.rx_hz;
++	if (copy)
++		hz = hz < 300000000u ? 145000000u : 435000000u;
++	if (hz && v->monitor_scan.state == MC_OFF && !v->monitor_scan.restore_fault &&
++	    v->state == RS_IDLE && !v->scan && !v->hotspot && !radio_listen_band(hz) &&
++#if CONFIG_CW
++	    !v->cw.active && !v->cw.preview && !v->cw.key_armed &&
++#endif
++	    radio_req_monitor_scan_start(hz, hz, 6250, copy ? -100 : -120, copy ? MC_FREQ_COPY : MC_DIGITAL))
++		ui_push(SCR_MONITOR_SCAN, copy ? 1 : 2);
++	else
++		ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
++}
++#endif
+ 
+ static void tools_select(uint16_t row, bool hold)
+ {
+@@ -8220,13 +8246,5 @@
+ 	#if CONFIG_MONITOR_SCAN
+ 	case T_MONITOR_SCAN: ui_push(SCR_MONITOR_SCAN, 0); break;
+-	case T_FREQ_COPY: {
+-		const radio_view_t *v = ui_view();
+-		uint32_t hz = v->ch.rx_hz < 300000000u ? 145000000u : 435000000u;
+-		if (v->monitor_scan.state == MC_OFF && v->state == RS_IDLE && !v->scan && !v->hotspot &&
+-		    radio_req_monitor_scan_start(hz, hz, 6250, -100, MC_FREQ_COPY))
+-			ui_push(SCR_MONITOR_SCAN, 0);
+-		else
+-			ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
+-		break;
+-	}
++	case T_FREQ_COPY: signal_search(true); break;
++	case T_DIGITAL_SEARCH: signal_search(false); break;
+ #endif
+@@ -8880,5 +8898,11 @@
+ 	static char title[25];
+ 	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
++	if (ui_rx_summary(m, title, sizeof title))
++		return title;
++	if (monitor_active() && ui_frame()->arg == 1)
++		return TR(MSCAN_COPY, "Frequency Copy");
++	if (monitor_active() && ui_frame()->arg == 2)
++		return TR(MSCAN_DIGITAL_SEARCH, "Digital Search");
+ 	if (!monitor_active() || m->hz == 0)
+-		return NULL;
++		return TR(MSCAN_TITLE, "Frequency Scan");
+ 	sbuf_t b;
+@@ -8905,3 +8929,3 @@
+ static const ui_scr_def_t monitor_scan_screen = {
+-	.name = "monitor-scan", .flags = SF_LIST | SF_FIELD, .prefix = TRN(MSCAN_TITLE, "Frequency Scan"),
++	.name = "monitor-scan", .flags = SF_LIST | SF_FIELD,
+ 	.hint = TRN(HINT_BACK, "Back"), .enter = monitor_enter, .leave = monitor_leave, .count = monitor_count,
+@@ -9170,36 +9194,51 @@
+ #if CONFIG_MONITOR_SCAN || CONFIG_CW
++#if CONFIG_MONITOR_SCAN
++// Keep the original Frequency Scan and Morse key positions across profiles.
++#define SIGNAL_DIGITAL_ROW (1u + CONFIG_CW)
++#define SIGNAL_COPY_ROW (SIGNAL_DIGITAL_ROW + 1u)
++#endif
++
+ static uint16_t signal_tools_count(void)
+ {
+-#if CONFIG_MONITOR_SCAN && CONFIG_CW
+-	return 2;
++#if CONFIG_MONITOR_SCAN
++	return SIGNAL_COPY_ROW + (board.radio && board.radio->frequency_copy != NULL);
+ #else
+ 	return 1;
+ #endif
+ }
+ 
+ static void signal_tools_item(uint16_t i, ui_item_t *it)
+ {
+ #if CONFIG_MONITOR_SCAN
++	if (i == SIGNAL_DIGITAL_ROW || i == SIGNAL_COPY_ROW) {
++		str_copy(it->label, sizeof it->label, i == SIGNAL_COPY_ROW ?
++			 TR(MSCAN_COPY, "Frequency Copy") : TR(MSCAN_DIGITAL_SEARCH, "Digital Search"));
++		return;
++	}
+ 	if (i == 0) {
+ 		str_copy(it->label, sizeof it->label, TR(MSCAN_TITLE, "Frequency Scan"));
+ 		return;
+ 	}
+ #endif
+ #if CONFIG_CW
+ 	str_copy(it->label, sizeof it->label, TR(MORSE_TOOL_TITLE, "Morse"));
+ #endif
+ }
+ 
+ static void signal_tools_select(uint16_t i, bool hold)
+ {
+ 	(void)hold;
+ #if CONFIG_MONITOR_SCAN
++	if (i == SIGNAL_DIGITAL_ROW || i == SIGNAL_COPY_ROW) {
++		signal_search(i == SIGNAL_COPY_ROW);
++		return;
++	}
+ 	if (i == 0) {
+ 		ui_push(SCR_MONITOR_SCAN, 0);
+ 		return;
+ 	}
+ #endif
+ #if CONFIG_CW
+ 	ui_push(SCR_MORSE, 0);
+ #endif
+ }
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4116,6 +4116,11 @@
+ msgctxt "MSCAN_COPY"
+ msgid "Frequency Copy"
+ msgstr "Copiar frecuencia"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "MSCAN_DIGITAL_SEARCH"
++msgid "Digital Search"
++msgstr "Búsqueda digital"
++
++#: core/ui/ui_menus.c
+ msgctxt "WORD_DUAL_WATCH"
+diff --git a/tests/host/uiSignalToolsTest.c b/tests/host/uiSignalToolsTest.c
+--- a/tests/host/uiSignalToolsTest.c
++++ b/tests/host/uiSignalToolsTest.c
+@@ -301,4 +301,44 @@
++}
++
++static void digital_search_test(const sim_geom_t *screen)
++{
++	char line[25];
++	radio_monitor_view_t hit = { .state = MC_HELD, .mode = MC_DMR, .cc = 0, .ts = 2, .tg = 334 };
++	CHECK(ui_rx_summary(&hit, line, sizeof line) && !strcmp(line, "DMR CC0 TS2 TG334"));
++	hit.cc = 15;
++	hit.tg = 16777215;
++	CHECK(ui_rx_summary(&hit, line, sizeof line) && !strcmp(line, "DMR CC15 TS2 TG16777215"));
++	hit.mode = MC_P25;
++	hit.id = 0x0af;
++	hit.tg = 42;
++	CHECK(ui_rx_summary(&hit, line, sizeof line) && !strcmp(line, "P25 NAC0AF TG42"));
++	hit.mode = MC_NXDN48;
++	hit.id = 0;
++	CHECK(ui_rx_summary(&hit, line, sizeof line) && !strcmp(line, "NXDN48 RAN0 TG42"));
++	hit.mode = MC_NXDN96;
++	hit.id = 63;
++	hit.tg = UINT32_MAX;
++	CHECK(ui_rx_summary(&hit, line, sizeof line) && !strcmp(line, "NXDN96 RAN63"));
++	hit.mode = MC_DMR;
++	hit.cc = UINT8_MAX;
++	hit.ts = 0;
++	hit.control = true;
++	CHECK(ui_rx_summary(&hit, line, sizeof line) && !strcmp(line, "DMR CTRL"));
++	hit.state = MC_VERIFY;
++	CHECK(!ui_rx_summary(&hit, line, sizeof line) && !line[0]);
++	hit.state = MC_HELD;
++	hit.restore_fault = true;
++	CHECK(!ui_rx_summary(&hit, line, sizeof line));
++
++	sim_reset(screen, SIM_MAP_K);
++	if (!run("vfokey quick ctx expect:screen=signal-tools"))
++		return;
++	uint32_t hz = sim_view()->ch.rx_hz;
++	CHECK(run("down down ok expect:screen=monitor-scan"));
++	CHECK(sim_view()->monitor_scan.hz == hz && sim_view()->monitor_scan.state == MC_LISTEN);
++	CHECK(run("long:back expect:screen=home"));
++	CHECK(sim_view()->monitor_scan.state == MC_OFF && sim_rec.tx_count == 0);
+ }
+ 
+ static void signal_tools_access_test(const sim_geom_t *screen)
+ {
+@@ -340,3 +380,4 @@
+ 	signal_tools_access_test(screen);
+ 	frequency_copy_test(screen);
++	digital_search_test(screen);
+ 	monitor_rx_bands_test(screen);
