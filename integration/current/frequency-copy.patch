@@ -98,9 +98,17 @@ diff --git a/core/radio/monitor_cw.h b/core/radio/monitor_cw.h
 diff --git a/core/radio/radio.h b/core/radio/radio.h
 --- a/core/radio/radio.h
 +++ b/core/radio/radio.h
-@@ -471,6 +471,7 @@
+@@ -465,12 +465,14 @@
+ 	uint16_t id;		// NAC, RAN, DG-ID or CAN; UINT16_MAX when unavailable
+ 	uint8_t state, mode;	// MC_* scan state and evidence
+ 	uint8_t cc, ts;		// CC = UINT8_MAX, TS = 0 when unavailable
+-	bool restore_fault, auto_digital, control;
+ 	uint32_t voice_hz, network, source_id;
+ 	uint16_t system_id, site, missing;
  	uint8_t dmr_control;	// CRC-verified control block or Tier III control-channel signalling
  	uint8_t ysf_dt;		// received YSF data type when saving a scan hit as a channel
++	// Keep each radio view the same size on the RAM-constrained DM36.
++	bool restore_fault : 1, auto_digital : 1, control : 1;
  	char source[11];
 +	subtone_t copied_tone;
  } radio_monitor_view_t;
