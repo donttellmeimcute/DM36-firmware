@@ -85,7 +85,7 @@ diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
  			if ((chip.shift & 0x7Fu) == FD6818_REG_CSS_STATUS && chip.css) {
  				chip.out = chip.css();
  			}
-@@ -818,6 +822,58 @@
+@@ -527,7 +531,59 @@
 +}
 +
 +static void test_scan_dcs(void)
@@ -139,11 +139,12 @@ diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
 +	CHECK(chip.protocol_errors == 0);
  }
  
- int main(void)
+ // RX sub-audio set-up in the radio's own order, and the 0x0C detect bits
+ static void test_rx_tones(void)
  {
 +	test_scan_dcs();
- 	test_setup_b();
- 	test_detect();
+ 	fd6818_t dev;
+ 	reset_chip();
 diff --git a/tests/host/Makefile b/tests/host/Makefile
 --- a/tests/host/Makefile
 +++ b/tests/host/Makefile
