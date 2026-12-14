@@ -1,0 +1,75 @@
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -5500,6 +5500,5 @@
+ #if CONFIG_UI_KAWAII
+-static void kawaii_grid(const ui_list_t *l, int y, int bottom)
++static void kawaii_grid(const ui_list_t *l, int y, int bottom, const font_t *f)
+ {
+ 	const ui_layout_t *L = &ui_layout;
+-	const font_t *f = L->small;
+ 	int w = gfx_width(), pitch = l->count <= 8 && bottom - y >= 248 ? (bottom - y) / 4 : 77;
+@@ -5600,5 +5599,6 @@
+ 	const ui_layout_t *L = &ui_layout;
+-	const font_t *f = L->small;
+ 	int w = gfx_width();
++	// Keep wrapped text pages in sync with ui_list_rows. Only shrink menu rows.
++	const font_t *f = w >= 200 && !s->large_text && !l->body ? L->tiny : L->small;
+ 	gfx_clear(ui_col.bg);
+ 	int y = list_top(v, s, l, true);
+@@ -5620,3 +5620,3 @@
+ 	if (kawaii() && l->grid && l->body == NULL && l->count > 0) {
+-		kawaii_grid(l, y, y_end);
++		kawaii_grid(l, y, y_end, f);
+ 		ui_draw_banner(s);
+@@ -6500,4 +6500,5 @@
+ 	int gh = bottom - top;
+-	const font_t *lf = L->small;
+-	const font_t *vf = L->medium;
++	bool compact = w >= 200 && !s->large_text;
++	const font_t *lf = compact ? L->tiny : L->small;
++	const font_t *vf = compact ? L->small : L->medium;
+ 	if (gh / 3 < lf->h + vf->h + 2)
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -1040,3 +1040,3 @@
+ 	int top = CU_BODY_Y + 17, bot = h - CU_BAR_H - CU_STRIP_Y - CU_GAP;
+-	int rowh = 45, step = rowh + CU_GAP;
++	int rowh = s->large_text ? 45 : 27, step = rowh + CU_GAP;
+ 	int rows = (bot - top + CU_GAP) / step;
+@@ -1090,3 +1090,3 @@
+ 		}
+-		cu_text_px(31, CU_STRIP_X_PAD + 12, y + rowh / 2, frame->label, fg, CU_LEFT, avail - vw);
++		cu_text_px(s->large_text ? 31 : 19, CU_STRIP_X_PAD + 12, y + rowh / 2, frame->label, fg, CU_LEFT, avail - vw);
+ 	}
+@@ -1150,3 +1150,3 @@
+ 		cu_upper(vup, sizeof vup, shown);
+-		cu_text_px(40, x + tw / 2, y + th - th * 2 / 5, vup, fg, CU_CENTER, tw - 2);
++		cu_text_px(s->large_text ? 40 : 19, x + tw / 2, y + th - th * 2 / 5, vup, fg, CU_CENTER, tw - 2);
+ 	}
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3200,3 +3200,21 @@
+ 	static const char *const sizes[] = { "240x320", "240x320i10x5" };
++	// Exercise every style, including the fallback menu used without the Bubble font.
++	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; ++g)
++		for (int style = 0; style < UI_STYLE_COUNT; ++style)
++			for (int large = 0; large <= 1; ++large) {
++				char msg[240] = "", problems[1][160] = {{0}};
++				sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++				ui_apply_setting(UI_SET_CLASSIC_STYLE, style);
++				ui_apply_setting(UI_SET_LARGE_TEXT, large);
++				if (!sim_run("ok wait:200 expect:screen=hub", msg, sizeof msg) ||
++				    sim_layout_issues(problems, 1) ||
++				    !sim_run("7 2 wait:200 down down down down down down down down", msg, sizeof msg) ||
++				    sim_layout_issues(problems, 1) ||
++				    !sim_run("long:back wait:200 quick wait:200 expect:screen=quick", msg, sizeof msg) ||
++				    sim_layout_issues(problems, 1)) {
++					printf("FAIL menu %s style=%d large=%d %s %s\n", sizes[g], style, large, msg, problems[0]);
++					fails++;
++				}
++			}
+ 	static const unsigned styles[] = {
+ 		UI_STYLE_BUBBLE_PINK, UI_STYLE_BUBBLE_TAN, UI_STYLE_BUBBLE_OLIVE, UI_STYLE_BUBBLE_NAVY,
