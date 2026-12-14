@@ -273,11 +273,12 @@ diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -7916,6 +7916,6 @@
+@@ -7916,7 +7916,7 @@
  // Internal tool IDs stay independent of the shortcuts assigned to visible rows.
  enum { T_SCAN, T_POSITION, T_HOTSPOT, T_USB_NET, T_SFR, T_ROAM, T_DIAG, T_APRS, T_BATTERY, T_ZONE_OFFER,
--       T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW, T_SATELLITE, T_COUNT };
-+       T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW, T_SATELLITE, T_FREQ_COPY, T_COUNT };
+        T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW,
+-       T_SATELLITE, T_DSTAR_RX, T_COUNT };
++       T_SATELLITE, T_DSTAR_RX, T_FREQ_COPY, T_COUNT };
  
  // Defined with the generic settings groups below; appended to Tools so every existing tool keeps its number
  #if CONFIG_SCAN && CONFIG_UI_SETTINGS
