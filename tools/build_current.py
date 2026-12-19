@@ -495,7 +495,7 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'tier3-control-replies.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'night-shift-green.patch', cwd=tree)
-	for patch in ('ui-bubble-channels.patch', 'ui-bubble-light-pink.patch'):
+	for patch in ('ui-bubble-channels.patch', 'ui-bubble-light-pink.patch', 'scan-channel-number-styles.patch'):
 		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	# WIRES-X acquisition and reply handling on YSF channels and the VFO
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply.patch', cwd=tree)
