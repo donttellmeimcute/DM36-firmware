@@ -1,0 +1,136 @@
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index acf7a76..f803fd5 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 Custom UI author (changes)
++// Copyright (c) 2026 lyra XE1POC (changes)
+ //
+ // Rounded bubbles with selectable palettes. It is an optional choice under
+ // Settings > Display > Visual style, like Classic. Included at the end of ui_screens.c so it can use that file's
+@@ -844,7 +845,7 @@ static void cu_channel_header(const radio_view_t *v, const ui_state_t *s, int y,
+ 	const font_t *f = ui_layout.tiny;
+ 	int center = gfx_width() / 2;
+ 	int side = cu_text(f, center + width / 2, y, mode_word(v), CU_TAN, CU_RIGHT, width / 3);
+-	if (!v->vfo) {
++	if (!v->vfo && home_show_channel_number(v, s)) {
+ 		sbuf_t b;
+ 		char num[8];
+ 		sb_init(&b, num, sizeof num);
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 62a0857..72bc075 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -1612,10 +1612,16 @@ static void sb_talk_alts(sbuf_t *b, uint32_t id, bool private_call, const char *
+ #endif
+ #endif
+ 
++// The scan kind stays SCAN_ZONE while listening to a call and waiting to resume.
++static bool home_show_channel_number(const radio_view_t *v, const ui_state_t *s)
++{
++	return !(CONFIG_SCAN && s->home_no_scan_number && v->scan == SCAN_ZONE);
++}
++
+ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ {
+ 	const ui_layout_t *L = &ui_layout;
+-	bool show_number = !(CONFIG_SCAN && s->home_no_scan_number && v->scan == SCAN_ZONE);
++	bool show_number = home_show_channel_number(v, s);
+ 	int w = gfx_width();
+ 	uint32_t rx_hz = v->ch.rx_hz;
+ #if CONFIG_P25_TRUNK
+@@ -4193,7 +4199,12 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+     gfx_clear(ui_col.bg);
+     int y = ui_draw_top(v, s, v->vfo ? "VFO" : NULL, v->vfo || s->home_no_zone ? NULL : v->zone_name) + 2;
+     if (!v->vfo) {
+-        sb_init(&b, buf, sizeof buf); sb_u32(&b, v->channel_number, 1); sb_chr(&b, ' '); sb_str(&b, v->ch.name);
++        sb_init(&b, buf, sizeof buf);
++        if (home_show_channel_number(v, s)) {
++            sb_u32(&b, v->channel_number, 1);
++            sb_chr(&b, ' ');
++        }
++        sb_str(&b, v->ch.name);
+         y = call_line(md, y, buf, ui_col.fg) + 2;
+     }
+     uint32_t hz = tx ? radio_tx_frequency(v) : v->ch.rx_hz;
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index a80b988..18b4a13 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -106,7 +106,7 @@ Centered Home uses the standard boot artwork and themes. On large color panels,
+ talk target where they fit, gives the status strip more height, and draws a thicker highlight divider. Its larger
+ battery and signal icons give way when unread or lock indicators need space. The Zone name on Home setting applies
+ independently of Large text. Pink Home can give the stored channel name priority over the frequency.
+-When Scan channel number is off, the standard, Centered and Pink Home layouts omit the channel number prefix
++When Scan channel number is off, all Home layouts, including Factory Classic and Bubble, omit the channel number prefix
+ throughout a zone scan, including while held on a channel. The channel name can use the space the prefix occupied.
+ 
+ `uiSim --ellipsis` (section 7) lists what is still shortened; `uiSim --layout` fails the build on a middle ellipsis
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+index 0e846d6..7598831 100644
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -16,7 +16,8 @@ On a channel the radio scans the current zone ("Scanning this zone"). In the VFO
+ bands ("Scanning RX bands"), including receive-only ranges, and wraps to the beginning. It skips gaps the radio
+ cannot tune. The status line shows SCAN, and the channel name changes as the scan moves.
+ For more room for the name on Home, set **Settings > Display > Scan channel number** to **Off**.
+-The number comes back when you stop the zone scan.
++This hides the prefix in every visual style, even while you listen to a call. The number comes back when you
++stop the zone scan. Digits saved as part of a channel name stay visible.
+ 
+ For a narrower VFO scan, open **Tools > Scan**. Select **Scan low** or **Scan high**, enter the MHz digits and
+ press **OK**. The radio remembers both limits. Both must be valid receive frequencies and at least one VFO step
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 30670b9..1d2e04c 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2878,6 +2878,20 @@ static void factory_classic_checks(void)
+             fails++;
+             continue;
+         }
++#if CONFIG_SCAN
++        if (!sim_run("scankey expect:scanning=1 expect:shows=3_COUNTY_DMR back "
++                     "ok 7 2 up up expect:focus=Scan_channel_number ok showhome wait:2000 "
++                     "reboot expect:shows=3_COUNTY_DMR scankey expect:scanning=1 expect:shows=SCAN "
++                     "expect:hides=3_COUNTY_DMR expect:shows=COUNTY_DMR "
++                     "rx:9991234,201,g expect:scanning=1 expect:hides=3_COUNTY_DMR expect:shows=COUNTY_DMR "
++                     "rxend back expect:scanning=0 expect:shows=3_COUNTY_DMR "
++                     "down scankey expect:mode=fm expect:hides=2_Valley_rpt expect:shows=Valley_rpt "
++                     "back expect:shows=2_Valley_rpt up", err, sizeof err)) {
++            printf("FAIL Factory Classic scan channel number [%s]: %s\n", sizes[i], err);
++            fails++;
++            continue;
++        }
++#endif
+         if (!sim_run("ok 7 up ok ok expect:screen=about", err, sizeof err)) {
+             printf("FAIL Classic About navigation [%s]: %s\n", sizes[i], err);
+             fails++;
+@@ -3212,6 +3226,7 @@ static void bubble_checks(void)
+ 				{ "return", "vfokey vfokey expect:vfo=0 expect:mode=dmr expect:shows=#3" },
+ 				{ "fm", "vfokey vfokey down expect:vfo=0 expect:mode=fm expect:shows=#2" },
+ 				{ "scan", "scankey expect:scanning=1 expect:shows=SCAN" },
++				{ "scan-hidden", "scankey expect:scanning=1 expect:shows=SCAN expect:hides=#3 expect:shows=COUNTY_DMR" },
+ 				{ "dual-lock", "quick 7 wait:1400 long:quick expect:dual=1 expect:locked=1 expect:shows=453.625" },
+ 				{ "restore", "scankey wait:1000 back vfokey expect:vfo=1" },
+ #if CONFIG_NXDN
+@@ -3238,6 +3253,8 @@ static void bubble_checks(void)
+ 				sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
+ 				ui_svc_setting_set(UI_SET_CLASSIC_STYLE, style);
+ 				ui_apply_setting(UI_SET_CLASSIC_STYLE, style);
++				if (!strcmp(name, "scan-hidden"))
++					ui_apply_setting(UI_SET_SCAN_CHANNEL_NUMBER, 0);
+ 				if (!strcmp(name, "tint"))
+ 					ui_apply_setting(UI_SET_HOME_TEXT_COLOR, UI_ACCENT_BLUE);
+ 				if (!strcmp(name, "large"))
+@@ -3250,7 +3267,8 @@ static void bubble_checks(void)
+ 				memcpy(&layout, &ui_layout, sizeof layout);
+ 				memcpy(&colors, &ui_col, sizeof colors);
+ 				err[0] = 0;
+-				if (!sim_run(cmd, err, sizeof err) || memcmp(&layout, &ui_layout, sizeof layout) ||
++				if (!sim_run(cmd, err, sizeof err) || (!strcmp(name, "scan-hidden") && sim_text_height("3")) ||
++				    memcmp(&layout, &ui_layout, sizeof layout) ||
+ 				    memcmp(&colors, &ui_col, sizeof colors) || gfx_get_pixel(16, 44) != seen[index] ||
+ 				    gfx_get_pixel(0, 38) == seen[index] || sim_layout_issues(issues, 1)) {
+ 					printf("FAIL Bubble %s [%s] style %u: %s %s\n", name, sizes[g], style, err,
