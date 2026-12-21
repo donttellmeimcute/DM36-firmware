@@ -445,7 +445,15 @@ def main():
 	                help='write the 220–230 MHz bench build with a separate name and output directory')
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
+	ap.add_argument('--tetra', action='store_true', help='experimental receive-only TETRA, English and Spanish')
 	args = ap.parse_args()
+	if args.tetra:
+		if (args.variant != 'full' or args.extended_fm or args.extended_tx or args.bench_tx_1p25m or
+		    args.p25_phase2 or args.with_modules or args.without or not args.dstar or args.no_m17 or
+		    args.no_mdc1200 or args.board != 'dm36'):
+			ap.error('--tetra is a separate full multimode RX profile for DM36')
+		if args.tree is None:
+			args.tree = ROOT / 'build' / 'tetra'
 	if (args.extended_fm or args.extended_tx) and args.board != 'dm36':
 		ap.error('extended TX profiles require --board dm36')
 	if args.p25_phase2_calibration and not args.p25_phase2:
@@ -541,6 +549,10 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
+	if args.tetra:
+		for patch in ('tetra-rx.patch', 'tetra-es.patch'):
+			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
+		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
 	p25_phase2_options = ()
@@ -570,6 +582,13 @@ def main():
 	options.update({name: 'y' if key in args.with_modules or
 	                (key in DEFAULT_RECEIVE_TOOLS and key not in disabled) else 'n'
 	                for key, name in EXPERIMENTAL_MODULES.items()})
+	if args.tetra:
+		# Leave the codec region untouched and keep every voice mode in this profile.
+		version += '-tetra'
+		preset = 'custom'
+		options.update(TETRA='y', NET_PPP='n', DMR_IP_GATEWAY='n', SATELLITE_TLE='n',
+		               LANG_ES='y', LANG_DEFAULT_ES='y')
+		variant = ('LTO=1',)
 	run('make', '-j%d' % args.jobs, 'BOARD=' + args.board, 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *extended_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options, 'all', 'stack-check', cwd=tree)

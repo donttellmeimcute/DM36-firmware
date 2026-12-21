@@ -1,5 +1,7 @@
 # XE1POC DM36 Firmware
 
+**[TETRA RX · DM36](docs/tetra-rx.md)** · Perfil experimental TMO/DMO, solo recepción. Incluye búsqueda, memorias y voz en claro con las tablas de ETSI que añade el usuario en el flasher.
+
 Port experimental del firmware multimodo de **lyra XE1POC** para el **Baofeng DM-36**. Usa el soporte de placa desarrollado por Joshua Fuller y los colaboradores de RadioFoundry.
 
 - [Flasher web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/). Selecciona **Instalar → Baofeng DM-36 · Experimental**. El flasher identifica el radio y guarda las dos memorias antes de escribir.
