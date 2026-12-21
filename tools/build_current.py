@@ -550,7 +550,7 @@ def main():
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	if args.tetra:
-		for patch in ('tetra-rx.patch', 'tetra-es.patch'):
+		for patch in ('tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch'):
 			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
