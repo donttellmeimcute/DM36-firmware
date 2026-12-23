@@ -547,8 +547,8 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-tx.patch', cwd=tree)
 	if args.p25_phase2 and args.board == 'dm36':
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
-	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'home-talkaround-power.patch', cwd=tree)
+	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	if args.tetra:
 		for patch in ('tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch', 'tetra-sim-kv.patch'):
