@@ -1,0 +1,52 @@
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -925,6 +925,10 @@
+ 		else if (voice_clear)
+ 			lx = draw_clear_voice(f, lx + f->w / 2, ty, sfg);
+ 	}
++#if CONFIG_TALKAROUND
++	if (v->talkaround && strip_fits(f, lx, rx, "TA"))
++		lx = gfx_text(f, lx + f->w, ty, "TA", swarn);
++#endif
+ #if CONFIG_DUAL_WATCH
+ 	const char *dual = TR(TOP_CHIP_DUAL, "DUAL");
+ 	if (!strip_fits(f, lx, rx, dual))
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -903,7 +903,7 @@
+ void radio_req_monitor_scan(uint8_t cmd) { post(RREQ_MONITOR_SCAN, cmd, pdMS_TO_TICKS(50)); }
+ #endif
+ void radio_req_monitor_held_up(void) { post(RREQ_MONITOR, 2, pdMS_TO_TICKS(50)); }
+-void radio_req_power(int8_t dir) { post(RREQ_POWER, dir, 0); }
++void radio_req_power(int8_t dir) { post(RREQ_POWER, dir, pdMS_TO_TICKS(50)); }
+ void radio_req_squelch(int8_t dir) { post(RREQ_SQUELCH, dir, 0); }
+ // The level must not be lost: the user looks at the bar, and the setting is already saved
+ void radio_req_volume(uint8_t step) { post(RREQ_VOLUME, step, pdMS_TO_TICKS(50)); }
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2696,6 +2696,15 @@
+ 		switch (ev->action) {
+ 		case ACT_POWER:
+ 			radio_req_power(1);
++			if (view->ch.mode == RADIO_MODE_DMR && board.power_count) {
++				static char label[32];
++				sbuf_t level;
++				uint8_t next = (view->power + 1u) % board.power_count;
++				sb_init(&level, label, sizeof label);
++				sb_str(&level, TR(QUICK_TOAST_POWER, "Power "));
++				sb_str(&level, ui_power_name(next, radio_tx_frequency(view)));
++				ui_toast(label);
++			}
+ 			return;
+ 		case ACT_ZONE_UP:
+ 		case ACT_ZONE_DOWN:
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1614,6 +1614,7 @@
+ 	{ "K top key hold: TG name / number after call back", "ok 7 8 up ok ok ok ok ok ok ok ok ok ok ok ok", "ok",
+ 	  "set47=19 shows=TG_name", 1, false },
+ 	{ "K a key set to power", "", "powerkey", "power=5", 1, false },
++	{ "K power key on DMR", "ok 4 up ok quick 4 back", "powerkey", "mode=dmr power=5", 1, false },
+ 	{ "K a key set to power, long", "", "long:powerkey", "power=5", 1, false },
+ 	{ "K a key set to the next zone", "", "zone+", "zone=1", 1, false },
+ 	{ "K a key set to the previous zone", "", "zone-", "zone=2", 1, false },

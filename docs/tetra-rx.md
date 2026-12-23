@@ -20,7 +20,7 @@ make -C build/tetra/tests/host run-tetra check-tetra-ui
 python3 build/tetra/tools/tetra_tables.py --self-test
 ```
 
-El receptor usa la salida de discriminador de 32 kHz de HR_C7000 y el filtro ancho de FD6818. En cada sintonía respeta el rango RX habilitado. Se reservan las claves RFKV 0x2000–0x200f y 0x2010 para evitar colisiones con prioridades de zona. Para liberar RAM, el receptor toma prestada la ventana del vocoder solo durante la sesión. Al terminar devuelve el módem y restablece el reloj.
+El receptor usa la salida de discriminador de 32 kHz de HR_C7000 y el filtro ancho de FD6818. En cada sintonía respeta el rango RX habilitado. Se reservan las claves RFKV 0x2100–0x210f y 0x2110. Las memorias antiguas se migran al guardarlas. La imagen de inicio en 0x2000 se conserva. Para liberar RAM, el receptor toma prestada la ventana del vocoder solo durante la sesión. Al terminar devuelve el módem y restablece el reloj.
 
 Las pruebas de host usan señales generadas. Antes de considerar este port validado en RF, comprueba con señales propias el nivel, la sincronización, la voz TMO y DMO, las pérdidas de muestras y la recuperación de FM y DMR tras salir. La ecualización parte del DM-32UV. Las otras placas requieren mediciones propias.
 
