@@ -76,7 +76,7 @@ class StandardReceiveTools(unittest.TestCase):
         self.assertEqual(prepare.call_args.kwargs['data_rx'], phase2)
         if phase2:
             expected += ('data-rx.patch',)
-        expected += ('home-talkaround-power.patch',)
+        expected += ('home-talkaround-power.patch', 'bubble-tx.patch')
         self.assertEqual(patches, [('git', 'apply', '--binary', build_current.PATCH_DIR / name)
                                    for name in expected])
         self.assertEqual(sync_catalogs[0], 'python3')
