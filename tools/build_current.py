@@ -549,6 +549,7 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'home-talkaround-power.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'bubble-tx.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'large-bubble-menus.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	if args.tetra:
