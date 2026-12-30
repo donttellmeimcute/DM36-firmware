@@ -550,7 +550,11 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'home-talkaround-power.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'bubble-tx.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'large-bubble-menus.patch', cwd=tree)
+	# The channel row enum also contains callsign routing fields in D-STAR builds.
+	tone_rows = 'tone-rows-full.patch' if dstar else 'tone-rows-lean.patch'
+	run('git', 'apply', '--binary', PATCH_DIR / tone_rows, cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dtmf-dcs-ctcss-only.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	if args.tetra:
 		for patch in ('tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch', 'tetra-sim-kv.patch'):
