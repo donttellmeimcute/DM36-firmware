@@ -100,16 +100,27 @@ index c30292f..b8c538a 100644
 +
  #endif
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
-index b5d69da..2034333 100644
+index b5d69da..a854950 100644
 --- a/core/ui/custom_ui.inc
 +++ b/core/ui/custom_ui.inc
-@@ -1241,7 +1241,13 @@ static __attribute__((noinline)) bool cu_quick(const radio_view_t *v, const ui_s
+@@ -1231,7 +1231,9 @@ static __attribute__((noinline)) bool cu_quick(const radio_view_t *v, const ui_s
+ 		sb_str(&b, label + 1);
+ 		cu_upper(up, sizeof up, name);
+ 		cu_text(L->tiny, x + tw / 2, y + 16, up, fg, CU_CENTER, tw - 8);
+-		if (edit) {
++		// The large Bubble faces lack '<'. Use the center row for the tone itself.
++		bool tone_edit = edit && ui_quick_kind(i, v) == QT_TONE;
++		if (edit && !tone_edit) {
+ 			sb_init(&b, shown, sizeof shown);
+ 			sb_chr(&b, '<');
+ 			sb_str(&b, value);
+@@ -1241,7 +1243,13 @@ static __attribute__((noinline)) bool cu_quick(const radio_view_t *v, const ui_s
  		}
  		char vup[16];
  		cu_upper(vup, sizeof vup, shown);
 -		cu_text_px(40, x + tw / 2, y + th - th * 2 / 5, vup, fg, CU_CENTER, tw - 2);
-+		if (edit && ui_quick_kind(i, v) == QT_TONE) {
-+			cu_text_px(40, x + tw / 2, y + th / 2, vup, fg, CU_CENTER, tw - 2);
++		if (tone_edit) {
++			cu_text_px(25, x + tw / 2, y + th / 2, vup, fg, CU_CENTER, tw - 6);
 +			cu_upper(up, sizeof up, quick_tone_target(s));
 +			cu_text(L->tiny, x + tw / 2, y + th - 12, up, fg, CU_CENTER, tw - 8);
 +		} else {
@@ -940,6 +951,29 @@ index 90fb67e..4ab9a33 100644
  	test_afsk();
  	test_position_build();
  	test_position_parse();
+diff --git a/tests/host/gfxTest.c b/tests/host/gfxTest.c
+--- a/tests/host/gfxTest.c
++++ b/tests/host/gfxTest.c
+@@ -250,9 +250,18 @@
+ 	CHECK(ui_quick_tile(QT_TONE, &v, &s, label, sizeof label, value, sizeof value));
+ 	CHECK(strcmp(value, GLYPH_DOT "T100.0") == 0);
+ 	s.quick_focus = QT_TONE; s.quick_edit = true; s.tone_target = RADIO_TONE_TX;
++	// Portrait tiles put the direction on its own line. Smaller displays keep it in the label.
++	bool stacked = gfx_width() >= 200 && gfx_height() >= 300;
++	s.tone_dcs = false;
++	s.tone_edit = v.ch.tx_tone;
++	CHECK(ui_quick_tile(QT_TONE, &v, &s, label, sizeof label, value, sizeof value));
++	CHECK(strcmp(label, stacked ? "3CTCSS" : "3CTCSS TX") == 0 && strcmp(value, "100.0") == 0);
++	s.tone_dcs = true;
++	CHECK(ui_quick_tile(QT_TONE, &v, &s, label, sizeof label, value, sizeof value));
++	CHECK(strcmp(value, "None") == 0);	// switching families hides the existing CTCSS tone
+ 	s.tone_edit.type = TONE_DCS_INV; s.tone_edit.value = 0754;
+ 	CHECK(ui_quick_tile(QT_TONE, &v, &s, label, sizeof label, value, sizeof value));
+-	CHECK(strcmp(label, "3Tone TX") == 0 && strcmp(value, "D754I") == 0);
++	CHECK(strcmp(label, stacked ? "3DCS" : "3DCS TX") == 0 && strcmp(value, "D754I") == 0);
+ 	ui_draw_quick(&v, &s);
+ 	snprintf(name, sizeof name, "%s_quick_tone", cls); save(name);
+ 	s.quick_edit = false;
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
 index 44f813b..f85dc73 100644
 --- a/tests/host/radioCoreTest.c
