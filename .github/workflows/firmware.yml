@@ -131,6 +131,35 @@ jobs:
             docs/cw-envelope.md
           if-no-files-found: error
 
+  tetra:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install C-SKY toolchain
+        run: |
+          set -eu
+          image=ghcr.io/radiofoundry/rfoundry-csky-gcc14@sha256:dde69b4d359c1371300c19dbc94586ce0f47dac4dd84f0cbae43920240977e97
+          container=$(docker create "$image")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p toolchain
+          docker cp "$container:/opt/csky-elf/." toolchain/
+          toolchain/bin/csky-elf-gcc --version
+      - name: Compile and test the TETRA RX and LoRa APRS profile
+        run: |
+          python3 tools/build_current.py --board dm36 --tetra --jobs 4
+          make -C build/tetra/tests/host -j4 run-tetra check-tetra-ui run-lora
+          cd build/tetra
+          git fetch --no-tags --depth=1 "$GITHUB_WORKSPACE" "$GITHUB_SHA"
+          export MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf- RFOUNDRY_PRESET=custom LTO=1 CONFIG_TETRA=y CONFIG_LORA_TX=y CONFIG_M17=y CONFIG_MDC1200=y CONFIG_DSTAR=y CONFIG_MONITOR_SCAN=y CONFIG_CW=y CONFIG_SATELLITE_TLE=n CONFIG_NET_PPP=n CONFIG_DMR_IP_GATEWAY=n CONFIG_LANG_ES=y CONFIG_LANG_DEFAULT_ES=y CONFIG_NET_HTTP=n CONFIG_SFR=n"
+          python3 tools/release.py --board dm36 --version "${GITHUB_SHA:0:8}-tetra" --git "$GITHUB_SHA"
+          (cd dist && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dm36-tetra-lora
+          path: build/tetra/dist/
+          if-no-files-found: error
+
   release:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: build

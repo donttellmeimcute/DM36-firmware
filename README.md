@@ -2,6 +2,8 @@
 
 **[TETRA RX · DM36](docs/tetra-rx.md)** · Perfil experimental TMO/DMO, solo recepción. Incluye TMO y DMO en el VFO, canales de memoria, CPS y voz en claro con las tablas de ETSI que añade el usuario en el flasher.
 
+**[LoRa APRS y sintonía automática](docs/tetra-rx.md#lora-aprs)** · El perfil TETRA RX del DM-36 incorpora LoRa APRS. Las versiones con APRS analógico permiten escuchar la frecuencia de paquetes y recuperar el canal de voz al pulsar PTT. La sintonía automática viene desactivada.
+
 Port experimental del firmware multimodo de **lyra XE1POC** para el **Baofeng DM-36**. Usa el soporte de placa desarrollado por Joshua Fuller y los colaboradores de RadioFoundry.
 
 - [Flasher web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/). Selecciona **Instalar → Baofeng DM-36 · Experimental**. El flasher identifica el radio y guarda las dos memorias antes de escribir.

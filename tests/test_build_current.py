@@ -43,6 +43,26 @@ class BuildTreeGuards(unittest.TestCase):
             self.assertFalse((tree / '.git').exists())
 
 
+
+class AprsProfiles(unittest.TestCase):
+    def test_tetra_and_lora_share_the_specific_handheld_build(self):
+        for options, enabled in ((['--board', 'dm36', '--tetra'], True), (['--board', 'dm36'], False)):
+            with self.subTest(options=options), patch('sys.argv', ['build_current.py', *options]), \
+                    patch.object(build_current, 'check_monitor_cw'), \
+                    patch.object(build_current, 'prepare'), \
+                    patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
+                    patch.object(build_current, 'run') as run:
+                build_current.main()
+                names = [call.args[-1].name for call in run.call_args_list
+                         if call.args[:3] == ('git', 'apply', '--binary')]
+                self.assertEqual(names.count('tetra-lora-aprs.patch'), int(enabled))
+                if enabled:
+                    self.assertEqual(names[-2:], ['aprs-rx-auto-tune.patch', 'tetra-lora-aprs.patch'])
+                    self.assertLess(names.index('tetra-rx.patch'), names.index('aprs-rx-auto-tune.patch'))
+                    self.assertIn('CONFIG_TETRA=y', run.call_args.args)
+                    self.assertIn('GITVERSION=eeb1b0ef-tetra', run.call_args.args)
+
+
 class StandardReceiveTools(unittest.TestCase):
     def build_command(self, *arguments, dstar=True):
         with patch('sys.argv', ['build_current.py', '--board', 'dm36', *arguments]), \
@@ -51,7 +71,7 @@ class StandardReceiveTools(unittest.TestCase):
                 patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
                 patch.object(build_current, 'run') as run:
             build_current.main()
-        *patches, sync_catalogs, tone_patch, delete_patch, aprs_patch, make = [call.args for call in run.call_args_list]
+        *patches, sync_catalogs, tone_patch, delete_patch, aprs_patch, rx_patch, sync_aprs, make = [call.args for call in run.call_args_list]
         expected = ('weak-uhf-rx.patch', 'ui-bubble-palettes.patch', 'startup-cat.patch',
                     'tier3-control-replies.patch', 'night-shift-green.patch', 'ui-bubble-channels.patch',
                     'ui-bubble-light-pink.patch',
@@ -89,6 +109,9 @@ class StandardReceiveTools(unittest.TestCase):
                                         build_current.PATCH_DIR / 'radio-channel-delete.patch'))
         self.assertEqual(aprs_patch, ('git', 'apply', '--binary',
                                       build_current.PATCH_DIR / 'aprs-beacon-formats.patch'))
+        self.assertEqual(rx_patch, ('git', 'apply', '--binary', '-C1',
+                                    build_current.PATCH_DIR / 'aprs-rx-auto-tune.patch'))
+        self.assertEqual(sync_aprs, sync_catalogs)
         self.assertEqual(make[0], 'make')
         return run.call_args.args, prepare.call_args.args
 
