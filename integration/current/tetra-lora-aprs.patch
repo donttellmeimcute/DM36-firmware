@@ -61,21 +61,23 @@ new file mode 100644
 diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
 --- a/boards/dm32/radio_dm32.c
 +++ b/boards/dm32/radio_dm32.c
-@@ -21,6 +21,13 @@
+@@ -21,6 +21,15 @@
  #include "fm_rx_audio.h"
  #include "audio_route.h"
  #include "hrc_afsk.h"
 +#if CONFIG_LORA_TX
 +#include "lora/lora_tx.h"
 +#include "lora_fd6818.h"
++#if CONFIG_WATCHDOG
 +#include "app/watchdog.h"
++#endif
 +#include "FreeRTOS.h"
 +#include "task.h"
 +#endif
  #include "radio/ref_trim.h"
  #include "radio/pa_keyup.h"
  
-@@ -193,6 +200,11 @@
+@@ -193,6 +202,11 @@
  static void speaker_activity(bool active);
  #endif
  static void ring_play(void);
@@ -87,7 +89,7 @@ diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
  static void amp(uint8_t who, bool on);
  static void audio(bool on);
  #ifdef BOARD_VOLUME_HEADER
-@@ -390,14 +402,45 @@
+@@ -390,14 +404,45 @@
  	return wide_rx ? (uint16_t)(fd.variant->bw_dmr | FD6818_BW_WIDEST) : fd.variant->bw_dmr;
  }
  
@@ -134,7 +136,7 @@ diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
  	.air_verified = true };
  
  // Per-burst keying off (task level): waits for the RF task to finish the burst it is in and leave the RF receiving
-@@ -765,7 +808,11 @@
+@@ -765,7 +810,11 @@
  			tone != NULL ? tone->value : 0);	// before FM_PTT: the modem takes the DCS code then
  		hrc7000_fm_tx(&modem, tx_wide);
  		if (!BOARD_PATH_PIN_BY_MODE) {
@@ -146,7 +148,7 @@ diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
  		}
  		fd6818_set_bandwidth(&fd, fm_bw_reg(bw));
  		fd6818_set_state(&fd, FD6818_STATE_TX);
-@@ -781,6 +828,12 @@
+@@ -781,6 +830,12 @@
  		pa_key();
  	}
  	ring_play();
@@ -159,7 +161,7 @@ diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
  	return true;
  }
  
-@@ -1229,7 +1282,92 @@
+@@ -1229,7 +1284,94 @@
  }
  #endif
  
@@ -210,24 +212,20 @@ diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
 +	UBaseType_t prio = uxTaskPriorityGet(NULL);
 +	vTaskPrioritySet(NULL, configMAX_PRIORITIES - 1);	// another task's turn costs the chirp
 +	const uint32_t air = lora_air_us(n) * 16u, step = LORA_STEP_US * 16u;	// 1/16 us
-+#if CONFIG_WATCHDOG
-+	uint32_t feed = 0;
-+#endif
 +	uint32_t t0 = hrc_cycles(), t = 0, last = 0, due = 0, phase = 0;
 +	int32_t set = lora_dev_hz16(rf_b, lora_dev_word(rf_b, -62500));
++#if CONFIG_WATCHDOG
++	// The idle task cannot run during these chirps. Feed only while this bounded burst is progressing.
++	const uint32_t feed_interval = 1000000u * 16u;
++	uint32_t next_feed = feed_interval;
++	watchdog_kick(hal_millis());
++#endif
 +	while (transmitting && (t = (hrc_cycles() - t0) / 21u * 4u) < air) {
 +		if (t < due)
 +			continue;
 +		phase += (uint32_t)(((int64_t)set * (int64_t)(t - last) * 1099512) >> 16);	// 2^32 / 1e6 / 256
 +		last = t;
 +		due = t + step;
-+#if CONFIG_WATCHDOG
-+		// The longest frame outlasts the idle watchdog. Feed only when progressing on air.
-+		if (t >= feed) {
-+			watchdog_kick(hal_millis());
-+			feed = t + 1000000u * 16u;
-+		}
-+#endif
 +		uint32_t end = due < air ? due : air - 1u;
 +		int32_t ff = lora_offset_hz(syms, n, (t + (end - t) / 2u) / 16u);
 +		uint32_t ahead = (uint32_t)(((int64_t)ff * step * 17592186) >> 16);
@@ -236,6 +234,12 @@ diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
 +		uint16_t w = lora_dev_word(rf_b, hz > 75000 ? 75000 : hz < -75000 ? -75000 : hz);
 +		fd6818_write(&fd, FD6818_REG_BAND_B, w);
 +		set = lora_dev_hz16(rf_b, w);
++#if CONFIG_WATCHDOG
++		if (t >= next_feed) {
++			watchdog_kick(hal_millis());
++			next_feed += feed_interval;
++		}
++#endif
 +	}
 +	vTaskPrioritySet(NULL, prio);
 +	lora_done = t >= air;
@@ -2899,7 +2903,7 @@ diff --git a/tests/host/loraRxTest.c b/tests/host/loraRxTest.c
 new file mode 100644
 --- /dev/null
 +++ b/tests/host/loraRxTest.c
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,183 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Copyright (c) 2026 M17Forge contributors
 +// The LoRa receiver (core/lora): packets made by lora_tx.c through one mixer branch 21 kHz wide at 32 kHz, off
@@ -3030,6 +3034,20 @@ new file mode 100644
 +			printf("off %.0f Hz, %.0f dB: %u packets, %u starts\n", at[i].off, at[i].snr, ngot, (unsigned)rx.tries);
 +		CHECK(ngot == 1 && got.len == len && memcmp(got.p, p, len) == 0);
 +		CHECK(abs(got.off_hz - (int)at[i].off) < 150);
++		CHECK(rx.lost == 0);
++	}
++	// Long APRS beacon with its three-byte prefix, then the full modem payload.
++	static const uint8_t lengths[] = { 112, LORA_LEN_MAX };
++	uint8_t max_beacon[LORA_LEN_MAX];
++	static const char report[] = "<\xff\x01TEST-7>APZRDF,WIDE1-1:=0147.00N/10346.00E>086/049439.125MHz D023 -760 /A=000185 ";
++	memset(max_beacon, 'x', sizeof max_beacon);
++	memcpy(max_beacon, report, sizeof report - 1u);
++	for (unsigned i = 0; i < sizeof lengths / sizeof lengths[0]; i++) {
++		lora_rx_open(&rx, 433, TUNED, on, NULL);
++		ngot = nbad = 0;
++		send(max_beacon, lengths[i], 100, 30, 0.2, 0, false);
++		CHECK(ngot == 1 && nbad == 0 && got.len == lengths[i] &&
++		      memcmp(got.p, max_beacon, lengths[i]) == 0);
 +		CHECK(rx.lost == 0);
 +	}
 +	// Clocks that are off apart from the carrier, either way
