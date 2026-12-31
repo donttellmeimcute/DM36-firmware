@@ -561,6 +561,10 @@ def main():
 		for patch in ('tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch', 'tetra-sim-kv.patch'):
 			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+		# The combined profile must fit before the stock codec. Reuse the DM32
+		# lossless UI format and verify every glyph and splash pixel as it is packed.
+		run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'lossless-ui-decode.patch', cwd=tree)
 	# Keep each target's existing receiver and codeplug layout. Only the opt-in
 	# TETRA build on this board also links the foreground LoRa APRS modem.
 	if args.board == 'dm36':

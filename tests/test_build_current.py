@@ -56,6 +56,7 @@ class AprsProfiles(unittest.TestCase):
                 names = [call.args[-1].name for call in run.call_args_list
                          if call.args[:3] == ('git', 'apply', '--binary')]
                 self.assertEqual(names.count('tetra-lora-aprs.patch'), int(enabled))
+                self.assertEqual(names.count('lossless-ui-decode.patch'), int(enabled))
                 if enabled:
                     self.assertEqual(names[-2:], ['aprs-rx-auto-tune.patch', 'tetra-lora-aprs.patch'])
                     self.assertLess(names.index('tetra-rx.patch'), names.index('aprs-rx-auto-tune.patch'))
